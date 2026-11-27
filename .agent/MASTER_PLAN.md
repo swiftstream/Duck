@@ -24,7 +24,7 @@ Shared API and semantics remain platform-independent unless a concrete platform 
 
 ## Release Baseline and Product Priority
 
-Duck 1.0.0 is the historical published baseline. The 1.1.0 engineering program is CLOSED / independently accepted. The local release documentation describes 1.1.0; remote publication remains separately gated by [Release Publication](RELEASE_PUBLICATION.md). [Task Archive](TASKS_ARCHIVE.md) owns compact milestone history; [Project Memory](PROJECT_MEMORY.md) owns durable source and validation facts.
+Duck 1.0.0 is the historical published baseline. Duck 1.1.0 is published and independently accepted, including exact-release CI and remote consumer validation. Future remote publication remains separately gated by [Release Publication](RELEASE_PUBLICATION.md). [Task Archive](TASKS_ARCHIVE.md) owns compact milestone history; [Project Memory](PROJECT_MEMORY.md) owns durable source and validation facts.
 
 ### Accepted 1.1 architecture
 

@@ -59,3 +59,7 @@ Closed the Swift 6.3 / SQL 3.1 / DuckDB 2.0 baseline, Codable persistence, migra
 ### Canonical bounded database resource architecture (1.1)
 
 Completed public Database identity and compatibility alias, thin exact-generation Connection handles, canonical pooling, ordinary and advanced execution routing, refresh-scoped Observation, conservative mutation publication, deterministic transaction/observation convergence, physical native retirement and terminal failure fencing. Final implementation and evidence independently accepted, full package/compatibility and example validation passed. Maintainer accepted the intentional explicit pool/connect behavioral changes for the minor version. See Project Memory and the current public docs. Full precision and comprehensive large-workload validation remain deferred to 1.2. Actual remote publication remains a separate event, not implied by engineering closure.
+
+### Stable 1.1 release
+
+Published Duck 1.1.0 on November 26, 2026. Completed unprefixed release-tag policy and exact-tag CI recovery, verified fresh Xcode and SwiftPM remote consumers and their runtime provenance, and verified the maintainer-published stable GitHub Release. The maintainer confirmed Discord and Telegram announcements published. Follow-up article publication remains unconfirmed. Post-release artifact compaction completed, preserving essential historical Markdown and incident evidence while retiring obsolete machine output.
