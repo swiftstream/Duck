@@ -152,6 +152,26 @@ Examples:
 - Do not append contributor/tool integration suffixes to ordinary maintainer-local commits.
 - Version numbers belong in the subject only when the committed change itself is version-specific metadata or an exact version update. Do not add versions merely because work occurred during a release campaign.
 
+### Dependency version bump subjects — mandatory
+
+When the durable change is an external dependency/package version bump, use this exact subject form:
+
+```text
+📦 Bump <Dependency> to v<version>
+```
+
+This rule is mandatory and takes precedence over purpose-oriented dependency wording such as `Require ...`, `Adopt ...`, or a description of a capability unlocked by the dependency.
+
+Use the concise human-facing release version in the subject. Omit a trailing patch `.0` for a minor-series release; include a non-zero patch component when it is material.
+
+Examples:
+
+```text
+📦 Bump SQL to v3.2
+📦 Bump Ultra to v2.4
+📦 Bump SomePackage to v1.7.1
+```
+
 ### Human-Oriented History
 
 Commit subjects describe the durable repository or product change, not internal development machinery.
