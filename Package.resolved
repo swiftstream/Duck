@@ -1,0 +1,15 @@
+{
+  "originHash" : "5f6c13aa54114c7377f257c6033f3e168e73ee032c43985f305c3b06306e3197",
+  "pins" : [
+    {
+      "identity" : "sql",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/SwiftStream/SQL",
+      "state" : {
+        "revision" : "9258ec25ab374bde21c8fd49500cb3c7720bbc69",
+        "version" : "3.2.0"
+      }
+    }
+  ],
+  "version" : 3
+}

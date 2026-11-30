@@ -498,7 +498,7 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/SwiftStream/SQL",
-            from: "3.1.0"
+            from: "3.2.0"
         )
     ],
     targets: [
