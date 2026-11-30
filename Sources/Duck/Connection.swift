@@ -451,9 +451,14 @@ extension Connection {
 
     /// Refreshes an Observation through this handle's exact authority.
     nonisolated(nonsending) func refreshObservation(
+        subscriptionID: ObservationSubscriptionID? = nil,
         _ snapshot: PreparedQuerySnapshot
     ) async throws -> ObservationRefresh {
-        try await runtime.refreshObservation(authority: authority, snapshot)
+        try await runtime.refreshObservation(
+            authority: authority,
+            subscriptionID: subscriptionID,
+            snapshot
+        )
     }
 
     /// Reports whether one transaction reservation remains live on the runtime.

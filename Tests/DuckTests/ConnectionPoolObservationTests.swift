@@ -24,10 +24,45 @@ private func createConnectionPoolObservationTable(
     )
 }
 
+private func createConnectionPoolObservationTable(
+    _ table: DB.Schema.Table,
+    on connection: Connection
+) async throws {
+    try await connection.execute(
+        SQL
+            .create
+            .table[any: table]
+            .tableDefinitions(
+                NewColumn("id", .integer),
+                NewColumn("value", .integer)
+            )
+    )
+}
+
 private func connectionPoolObservationQuery(
     for table: DB.Table
 ) -> any SQLable {
     SQL.select(table.column("id"), table.column("value")).from(table)
+}
+
+private func connectionPoolObservationQuery(
+    for table: DB.Schema.Table
+) -> any SQLable {
+    SQL.select(table.column("id"), table.column("value")).from(table)
+}
+
+private func insertConnectionPoolObservationRow(
+    _ id: Int32,
+    value: Int32,
+    into table: DB.Schema.Table,
+    on connection: Connection
+) async throws {
+    try await connection.execute(
+        SQL
+            .insertInto(table, fields: "id", "value")
+            .values
+            .values(id, value)
+    )
 }
 
 private func connectionPoolObservationSequenceQuery(
@@ -110,21 +145,25 @@ struct ConnectionPoolObservationTests {
     @Test("OP01 Database observation survives pooled lease return and Connection reuse")
     func databaseObservationSurvivesPoolLeaseReuse() async throws {
         let database = try Database.Runtime()
-        let pool = try database.pool(maximumConnections: 1)
-        let table = DB.Table(connectionPoolObservationName("pool_observation_lease"))
+        let pool = try await database.canonicalPool()
+        let table = DB.Catalog("memory")
+            .schema("main")
+            .table(connectionPoolObservationName("pool_observation_lease"))
 
-        let (initialConnectionId, initialIterator) = try await pool.connection { connection in
+        try await pool.connection { connection in
             try await createConnectionPoolObservationTable(table, on: connection)
-            let observation = try database.observe(connectionPoolObservationQuery(for: table))
-            var iterator = observation.makeAsyncIterator()
-            let initial = try #require(try await iterator.next())
-            #expect(initial.rows.isEmpty)
-            return (connection.id, iterator)
+        }
+        let reusableConnectionId = try await pool.connection { connection in
+            connection.id
         }
 
-        var iterator = initialIterator
+        let observation = try database.observe(connectionPoolObservationQuery(for: table))
+        var iterator = observation.makeAsyncIterator()
+        let initial = try #require(try await iterator.next())
+        #expect(initial.rows.isEmpty)
+
         let reusedConnectionId = try await pool.connection { connection in
-            #expect(connection.id == initialConnectionId)
+            #expect(connection.id == reusableConnectionId)
             try await insertConnectionPoolObservationRow(
                 1,
                 value: 10,
@@ -133,7 +172,7 @@ struct ConnectionPoolObservationTests {
             )
             return connection.id
         }
-        #expect(reusedConnectionId == initialConnectionId)
+        #expect(reusedConnectionId == reusableConnectionId)
 
         let changed = try #require(try await iterator.next())
         #expect(changed.rows.count == 1)
@@ -145,21 +184,25 @@ struct ConnectionPoolObservationTests {
     @Test("OP02 pooled observation refresh requires the active exact lease")
     func pooledObservationRefreshRequiresActiveLease() async throws {
         let database = try Database.Runtime()
-        let pool = try database.pool(maximumConnections: 1)
-        let table = DB.Table(connectionPoolObservationName("pool_observation_refresh"))
-        let pooledConnection = try await pool.connection { connection in
+        let pool = try await database.canonicalPool()
+        let table = DB.Catalog("memory")
+            .schema("main")
+            .table(connectionPoolObservationName("pool_observation_refresh"))
+        try await pool.connection { connection in
             try await createConnectionPoolObservationTable(table, on: connection)
-            return connection
+        }
+        let pooledConnection = try await pool.connection { connection in
+            connection
         }
         let snapshot = try PreparedQuerySnapshot(connectionPoolObservationQuery(for: table))
-        let tableName = try #require(ObservationTableName(components: [table.name]))
         let registration = await database.observationCoordinator.register(initial: .database)
         var iterator = registration.invalidations.makeAsyncIterator()
 
         let activeConnection = try await pool.connection { connection in
             let refresh = try await connection.refreshObservation(snapshot)
             #expect(refresh.result.rows.isEmpty)
-            #expect(refresh.dependency == .tables([tableName]))
+            #expect(refresh.relationCandidate != nil)
+            #expect(await connection.runtime.isCatalogCoreTaintedForTesting() == false)
             return connection
         }
         #expect(activeConnection.id == pooledConnection.id)

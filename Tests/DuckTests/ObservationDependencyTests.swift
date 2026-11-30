@@ -153,6 +153,51 @@ struct ObservationDependencyTests {
         #expect(ObservationDependency.database.matches(usersInvalidation))
         #expect(usersDependency.matches(usersInvalidation))
         #expect(!usersDependency.matches(logsInvalidation))
+
+        let epoch1 = ObservationCatalogEpoch(rawValue: 1)
+        let epoch2 = ObservationCatalogEpoch(rawValue: 2)
+        let certifiedUsers = ObservationCertifiedRelationIdentity(
+            epoch: epoch1,
+            databaseName: "memory",
+            schemaName: "main",
+            tableName: "users",
+            databaseOid: 10,
+            schemaOid: 20,
+            tableOid: 30
+        )
+        let certifiedLogs = ObservationCertifiedRelationIdentity(
+            epoch: epoch1,
+            databaseName: "memory",
+            schemaName: "main",
+            tableName: "logs",
+            databaseOid: 10,
+            schemaOid: 20,
+            tableOid: 31
+        )
+        let recreatedUsers = ObservationCertifiedRelationIdentity(
+            epoch: epoch2,
+            databaseName: "memory",
+            schemaName: "main",
+            tableName: "users",
+            databaseOid: 10,
+            schemaOid: 20,
+            tableOid: 32
+        )
+        let certifiedUsersDependency = ObservationDependency.certifiedRelation(certifiedUsers)
+        let certifiedUsersImpact = ObservationInvalidation.certifiedRelation(certifiedUsers)
+        let certifiedLogsImpact = ObservationInvalidation.certifiedRelation(certifiedLogs)
+
+        #expect(!certifiedUsersDependency.matches(.none))
+        #expect(ObservationDependency.database.matches(certifiedUsersImpact))
+        #expect(certifiedUsersDependency.matches(.database))
+        #expect(certifiedUsersDependency.matches(certifiedUsersImpact))
+        #expect(!certifiedUsersDependency.matches(certifiedLogsImpact))
+        #expect(certifiedUsersDependency.matches(.certifiedRelation(recreatedUsers)))
+        #expect(ObservationDependency.tables([]).matches(certifiedUsersImpact))
+        #expect(certifiedUsersDependency.matches(.tables([])))
+        #expect(
+            certifiedUsersImpact.merged(with: certifiedLogsImpact) == .database
+        )
     }
 
     @Test("Coordinator registrations update, coalesce, finish, and remain database-local")

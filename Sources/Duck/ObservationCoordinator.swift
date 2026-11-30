@@ -67,8 +67,23 @@ struct ObservationRefreshCheckpoint: Sendable {
     let phase: ObservationRefreshCheckpointPhase
     /// The observation registration being refreshed.
     let subscriptionID: ObservationSubscriptionID
-    /// The authoritative result and dependency produced by the READ ONLY refresh.
+    /// The result and optional certified relation candidate produced by the READ ONLY refresh.
     let refresh: ObservationRefresh
+}
+
+/// Identifies the selected invalidation form captured by a deterministic route witness.
+enum ObservationPublicationKindForTesting: Equatable, Sendable {
+    case certifiedRelation
+    case legacyTables
+    case database
+}
+
+/// Records one real publication's final invalidation form and matched subscriptions.
+struct ObservationPublicationRouteWitness: Equatable, Sendable {
+    /// The invalidation selected at the publication truth boundary.
+    let kind: ObservationPublicationKindForTesting
+    /// The active subscriptions matched when the selected invalidation was delivered.
+    let matchingRouteCount: Int
 }
 
 /// Inert, internal synchronization and event reporting for Observation tests.
@@ -194,6 +209,7 @@ struct ObservationTableName: Hashable, Sendable {
 enum ObservationDependency: Equatable, Sendable {
     case database
     case tables(Set<ObservationTableName>)
+    case certifiedRelation(ObservationCertifiedRelationIdentity)
 
     /// Analyzes DuckDB binder table names without executing the analysis SQL.
     static func analyze(sql: String, on nativeConnection: NativeConnection) -> Self {
@@ -225,6 +241,16 @@ enum ObservationDependency: Equatable, Sendable {
                 return true
             case .tables(let dependencyTables):
                 return !invalidatedTables.isDisjoint(with: dependencyTables)
+            case .certifiedRelation:
+                return true
+            }
+        case .certifiedRelation(let invalidatedIdentity):
+            switch self {
+            case .database, .tables:
+                return true
+            case .certifiedRelation(let dependencyIdentity):
+                return dependencyIdentity.epoch != invalidatedIdentity.epoch
+                    || dependencyIdentity == invalidatedIdentity
             }
         }
     }
@@ -234,6 +260,7 @@ enum ObservationDependency: Equatable, Sendable {
 enum ObservationInvalidation: Equatable, Sendable {
     case none
     case tables(Set<ObservationTableName>)
+    case certifiedRelation(ObservationCertifiedRelationIdentity)
     case database
 
     /// Merges two invalidations while preserving database-wide dominance.
@@ -245,6 +272,10 @@ enum ObservationInvalidation: Equatable, Sendable {
             return .database
         case (.tables(let left), .tables(let right)):
             return .tables(left.union(right))
+        case (.certifiedRelation(let left), .certifiedRelation(let right)):
+            return left == right ? self : .database
+        case (.tables, .certifiedRelation), (.certifiedRelation, .tables):
+            return .database
         }
     }
 }
@@ -264,6 +295,9 @@ actor ObservationCoordinator {
     private var testControl: ObservationRefreshTestControl?
     private var databasePublicationCaptureArmedForTesting = false
     private var capturedDatabasePublicationMatchCountForTesting: Int?
+    private var publicationRouteCaptureArmedForTesting = false
+    private var capturedPublicationRouteWitnessForTesting: ObservationPublicationRouteWitness?
+    private var observationExecutionCountsBySubscriptionForTesting: [ObservationSubscriptionID: Int] = [:]
     private var currentCatalogEpoch = ObservationCatalogEpoch(rawValue: 0)
     private var activeCatalogUncertaintyTokens: Set<ObservationCatalogUncertaintyToken> = []
     private var isCatalogEpochProofUsable = true
@@ -407,6 +441,9 @@ actor ObservationCoordinator {
             bufferingPolicy: .bufferingNewest(1)
         )
         subscriptions[id] = Subscription(dependency: dependency, continuation: continuation)
+        if testControl != nil {
+            observationExecutionCountsBySubscriptionForTesting[id] = 0
+        }
         resumeReadySubscriptionCountWaiters()
         return ObservationRegistration(id: id, invalidations: stream)
     }
@@ -418,19 +455,105 @@ actor ObservationCoordinator {
 
     /// Delivers one coalesced rerun signal to every active matching subscription.
     func invalidate(_ invalidation: ObservationInvalidation) async {
-        if invalidation != .none, let hook = invalidationTestHook {
-            invalidationTestHook = nil
-            await hook(invalidation)
+        await pauseBeforeInvalidationForTesting(invalidation)
+        deliver(invalidation)
+    }
+
+    /// Atomically validates and publishes one ordinary mutation's certified relation impact.
+    func publishOrdinaryMutation(candidate: ObservationRelationCandidate?) async {
+        let expectedImpact: ObservationInvalidation = candidate.map {
+            .certifiedRelation($0.identity)
+        } ?? .database
+        await pauseBeforeInvalidationForTesting(expectedImpact)
+
+        let invalidation: ObservationInvalidation
+        if let candidate,
+           candidate.expectedEpoch == candidate.identity.epoch,
+           isCatalogEpochProofUsable,
+           activeCatalogUncertaintyTokens.isEmpty,
+           currentCatalogEpoch == candidate.expectedEpoch {
+            invalidation = .certifiedRelation(candidate.identity)
+        } else {
+            invalidation = .database
         }
+        deliver(invalidation)
+    }
+
+    private func pauseBeforeInvalidationForTesting(_ invalidation: ObservationInvalidation) async {
+        guard invalidation != .none, let hook = invalidationTestHook else {
+            return
+        }
+        invalidationTestHook = nil
+        await hook(invalidation)
+    }
+
+    private func deliver(_ invalidation: ObservationInvalidation) {
         if invalidation == .database, databasePublicationCaptureArmedForTesting {
-            capturedDatabasePublicationMatchCountForTesting = matchAndDeliver(
+            let matchingRouteCount = matchAndDeliver(
                 invalidation,
                 shouldDeliver: false
             )
+            capturedDatabasePublicationMatchCountForTesting = matchingRouteCount
             databasePublicationCaptureArmedForTesting = false
+            capturePublicationRouteWitnessIfArmed(
+                invalidation,
+                matchingRouteCount: matchingRouteCount
+            )
             return
         }
-        _ = matchAndDeliver(invalidation, shouldDeliver: true)
+        let matchingRouteCount = matchAndDeliver(invalidation, shouldDeliver: true)
+        capturePublicationRouteWitnessIfArmed(
+            invalidation,
+            matchingRouteCount: matchingRouteCount
+        )
+    }
+
+    /// Atomically installs a certified dependency after lease return or leaves coverage broad.
+    @discardableResult
+    func installObservationDependency(
+        subscriptionID: ObservationSubscriptionID,
+        candidate: ObservationRelationCandidate?
+    ) -> Bool {
+        guard var subscription = subscriptions[subscriptionID] else {
+            return false
+        }
+        guard let candidate,
+              candidate.expectedEpoch == candidate.identity.epoch,
+              isCatalogEpochProofUsable,
+              activeCatalogUncertaintyTokens.isEmpty,
+              currentCatalogEpoch == candidate.expectedEpoch else {
+            subscription.dependency = .database
+            subscriptions[subscriptionID] = subscription
+            return false
+        }
+        subscription.dependency = .certifiedRelation(candidate.identity)
+        subscriptions[subscriptionID] = subscription
+        return true
+    }
+
+    private func capturePublicationRouteWitnessIfArmed(
+        _ invalidation: ObservationInvalidation,
+        matchingRouteCount: Int
+    ) {
+        guard publicationRouteCaptureArmedForTesting else {
+            return
+        }
+        let kind: ObservationPublicationKindForTesting
+        switch invalidation {
+        case .none:
+            return
+        case .tables:
+            kind = .legacyTables
+        case .certifiedRelation:
+            kind = .certifiedRelation
+        case .database:
+            kind = .database
+        }
+        capturedPublicationRouteWitnessForTesting = ObservationPublicationRouteWitness(
+            kind: kind,
+            matchingRouteCount: matchingRouteCount
+        )
+        publicationRouteCaptureArmedForTesting = false
     }
 
     /// Injects one invalidation through normal matching and returns the number of matched subscriptions.
@@ -465,6 +588,7 @@ actor ObservationCoordinator {
         guard let subscription = subscriptions.removeValue(forKey: subscriptionID) else {
             return
         }
+        observationExecutionCountsBySubscriptionForTesting.removeValue(forKey: subscriptionID)
         subscription.continuation.finish()
         resumeReadySubscriptionCountWaiters()
     }
@@ -472,6 +596,19 @@ actor ObservationCoordinator {
     /// Returns a snapshot of currently registered dependencies for deterministic tests.
     var dependenciesForTesting: [ObservationSubscriptionID: ObservationDependency] {
         subscriptions.mapValues(\.dependency)
+    }
+
+    /// Returns per-subscription native user-query counts for test-controlled observations.
+    var observationExecutionCountsForTesting: [ObservationSubscriptionID: Int] {
+        observationExecutionCountsBySubscriptionForTesting
+    }
+
+    /// Records a completed native observation user query only while its test witness is active.
+    func recordObservationExecutionForTesting(subscriptionID: ObservationSubscriptionID) {
+        guard let count = observationExecutionCountsBySubscriptionForTesting[subscriptionID] else {
+            return
+        }
+        observationExecutionCountsBySubscriptionForTesting[subscriptionID] = count + 1
     }
 
     /// Returns the number of live Observation subscriptions for deterministic tests.
@@ -502,6 +639,14 @@ actor ObservationCoordinator {
         databasePublicationCaptureArmedForTesting = false
         capturedDatabasePublicationMatchCountForTesting = nil
         testControl = control
+        if control == nil {
+            observationExecutionCountsBySubscriptionForTesting.removeAll(keepingCapacity: true)
+        } else {
+            for subscriptionID in subscriptions.keys
+                where observationExecutionCountsBySubscriptionForTesting[subscriptionID] == nil {
+                observationExecutionCountsBySubscriptionForTesting[subscriptionID] = 0
+            }
+        }
     }
 
     /// Arms one real database-wide publication capture while a test controller is installed.
@@ -520,6 +665,23 @@ actor ObservationCoordinator {
     func takeDatabasePublicationCaptureForTesting() -> Int? {
         defer { capturedDatabasePublicationMatchCountForTesting = nil }
         return capturedDatabasePublicationMatchCountForTesting
+    }
+
+    /// Arms one route witness for the next real invalidation publication.
+    func armPublicationRouteCaptureForTesting() -> Bool {
+        guard testControl != nil,
+              !publicationRouteCaptureArmedForTesting,
+              capturedPublicationRouteWitnessForTesting == nil else {
+            return false
+        }
+        publicationRouteCaptureArmedForTesting = true
+        return true
+    }
+
+    /// Consumes the final invalidation kind and matched-route count from one real publication.
+    func takePublicationRouteCaptureForTesting() -> ObservationPublicationRouteWitness? {
+        defer { capturedPublicationRouteWitnessForTesting = nil }
+        return capturedPublicationRouteWitnessForTesting
     }
 
     /// Reaches one test checkpoint when a controller is installed; otherwise this is inert.

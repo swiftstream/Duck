@@ -45,6 +45,20 @@ struct ObservationCertifiedRelationIdentity: Hashable, Sendable {
     let tableOid: UInt64
 }
 
+/// Carries one certified relation proof from a prepared observation or ordinary mutation.
+struct ObservationRelationCandidate: Hashable, Sendable {
+    /// The complete native identity certified by the metadata snapshot.
+    let identity: ObservationCertifiedRelationIdentity
+    /// The epoch whose proof must still be clean when the candidate is installed or published.
+    let expectedEpoch: ObservationCatalogEpoch
+
+    /// Creates a candidate whose expected epoch is the identity's proof epoch.
+    init(identity: ObservationCertifiedRelationIdentity) {
+        self.identity = identity
+        expectedEpoch = identity.epoch
+    }
+}
+
 /// Captures exact public column metadata needed by later read and key-domain proof.
 struct ObservationRelationColumnFacts: Hashable, Sendable {
     /// The exact case-sensitive metadata column name.

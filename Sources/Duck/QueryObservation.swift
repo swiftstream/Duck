@@ -110,11 +110,6 @@ public struct QueryObservation: AsyncSequence, Sendable {
                     repeated: false
                 )
                 try Task.checkCancellation()
-                await resolvedDatabase.observationCoordinator.update(
-                    subscriptionID: registered.id,
-                    dependency: initial.dependency
-                )
-                try Task.checkCancellation()
                 lastEmitted = initial.result
                 continuation.yield(initial.result)
 
@@ -129,11 +124,6 @@ public struct QueryObservation: AsyncSequence, Sendable {
                         subscriptionID: registered.id,
                         snapshot: snapshot,
                         repeated: true
-                    )
-                    try Task.checkCancellation()
-                    await resolvedDatabase.observationCoordinator.update(
-                        subscriptionID: registered.id,
-                        dependency: refreshed.dependency
                     )
                     try Task.checkCancellation()
                     if lastEmitted != refreshed.result {
@@ -162,7 +152,10 @@ public struct QueryObservation: AsyncSequence, Sendable {
         ) async throws -> ObservationRefresh {
             let pool = try await database.canonicalPool()
             let refreshed = try await pool.connection { connection in
-                let refreshed = try await connection.refreshObservation(snapshot)
+                let refreshed = try await connection.refreshObservation(
+                    subscriptionID: subscriptionID,
+                    snapshot
+                )
                 if repeated {
                     await database.observationCoordinator.checkpointForTesting(
                         ObservationRefreshCheckpoint(
@@ -184,6 +177,11 @@ public struct QueryObservation: AsyncSequence, Sendable {
                     )
                 )
             }
+            try Task.checkCancellation()
+            await database.observationCoordinator.installObservationDependency(
+                subscriptionID: subscriptionID,
+                candidate: refreshed.relationCandidate
+            )
             return refreshed
         }
     }
@@ -198,6 +196,6 @@ public struct QueryObservation: AsyncSequence, Sendable {
 struct ObservationRefresh: Sendable {
     /// The successful QueryResult produced by the committed refresh.
     let result: QueryResult
-    /// The dependency discovered for the committed refresh.
-    let dependency: ObservationDependency
+    /// The certified relation proof eligible for installation after its Pool lease returns.
+    let relationCandidate: ObservationRelationCandidate?
 }

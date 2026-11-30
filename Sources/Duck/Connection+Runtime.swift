@@ -1,13 +1,13 @@
 import Foundation
 import SQL
 
-/// Owns one observed preparation's execution SQL, normalized bindings, analysis SQL, and semantic trace.
+/// Owns one observed preparation's execution SQL, normalized bindings, and semantic trace.
 struct PreparedQuerySnapshot: Sendable {
     /// SQL sent to DuckDB for real execution.
     let sql: String
     /// Values bound to the split execution SQL.
     let bindings: [Value]
-    /// SQL passed only to observation dependency analysis.
+    /// Plain SQL retained for isolated legacy analyzer compatibility coverage.
     let analysisSQL: String
     /// SQL-owned preparation semantics from the same render as the execution SQL.
     let preparationTrace: SQLPreparationTrace
@@ -205,7 +205,7 @@ private enum NativeCancellationPolicy: Equatable {
 
 private enum NativeObservationPublicationPolicy: Equatable {
     case none
-    case ordinary
+    case ordinary(ObservationRelationCandidate?)
     case transaction(TransactionReservationId)
 }
 
@@ -356,6 +356,13 @@ extension Connection {
             }
             defer { releaseOrdinaryLease() }
 
+            return await relationFactsUnderOrdinaryAdmission(for: key)
+        }
+
+        /// Returns relation facts while the caller already owns ordinary admission.
+        private func relationFactsUnderOrdinaryAdmission(
+            for key: ObservationRelationLookupKey
+        ) async -> ObservationRelationFacts? {
             guard transactionState == nil,
                   catalogProofEligibility == .pristine,
                   let epoch = await database.observationCoordinator.captureCleanCatalogEpoch() else {
@@ -1215,6 +1222,66 @@ extension Connection {
             appenders[id] != nil
         }
 
+        private func observationRelationCandidate(
+            for snapshot: PreparedQuerySnapshot
+        ) async -> ObservationRelationCandidate? {
+            guard case .complete(let semantics) = snapshot.preparationTrace,
+                  semantics.preparedBindingCount == snapshot.bindings.count,
+                  semantics.connectionContext == .preserving,
+                  case .directSelect(let select) = semantics.statement else {
+                return nil
+            }
+
+            switch select.projection {
+            case .allColumns, .columns(_):
+                break
+            case .unavailable:
+                return nil
+            }
+            switch select.predicate {
+            case .none:
+                break
+            case .andEqualities(let conjunction) where !conjunction.hasUnrepresentedEqualities:
+                break
+            case .andEqualities(_), .unavailable:
+                return nil
+            }
+            guard let key = ObservationRelationLookupKey(relationReference: select.relation),
+                  let facts = await relationFactsUnderOrdinaryAdmission(for: key),
+                  facts.readEligibility else {
+                return nil
+            }
+            return ObservationRelationCandidate(identity: facts.identity)
+        }
+
+        private func ordinaryMutationRelationCandidate(
+            for snapshot: PreparedQuerySnapshot
+        ) async -> ObservationRelationCandidate? {
+            guard case .complete(let semantics) = snapshot.preparationTrace,
+                  semantics.preparedBindingCount == snapshot.bindings.count,
+                  semantics.connectionContext == .preserving else {
+                return nil
+            }
+
+            let relation: SQLPreparationRelationReference
+            switch semantics.statement {
+            case .directInsert(let insert):
+                relation = insert.relation
+            case .directUpdate(let update):
+                relation = update.relation
+            case .directDelete(let delete):
+                relation = delete.relation
+            case .directSelect(_), .unavailable:
+                return nil
+            }
+            guard let key = ObservationRelationLookupKey(relationReference: relation),
+                  let facts = await relationFactsUnderOrdinaryAdmission(for: key),
+                  facts.mutationEffectEligibility else {
+                return nil
+            }
+            return ObservationRelationCandidate(identity: facts.identity)
+        }
+
         private func executeOrdinaryQuery(
             _ snapshot: PreparedQuerySnapshot,
             authority: ConnectionAuthority
@@ -1224,7 +1291,7 @@ extension Connection {
             return try await executeUserSnapshotWithCatalogUncertainty(
                 snapshot,
                 materializeRows: true,
-                observationPublicationPolicy: .ordinary
+                observationPublicationPolicy: .ordinary(nil)
             )
         }
 
@@ -1237,7 +1304,7 @@ extension Connection {
             return try await executeUserSnapshotWithCatalogUncertainty(
                 snapshot,
                 materializeRows: false,
-                observationPublicationPolicy: .ordinary
+                observationPublicationPolicy: .ordinary(nil)
             ).rowsChanged
         }
 
@@ -1931,7 +1998,7 @@ extension Connection {
                 authority: authority,
                 dynamicBindings: dynamicBindings,
                 materializeRows: materializeRows,
-                observationPublicationPolicy: .ordinary
+                observationPublicationPolicy: .ordinary(nil)
             )
         }
 
@@ -3229,6 +3296,12 @@ extension Connection {
             materializeRows: Bool,
             observationPublicationPolicy: NativeObservationPublicationPolicy
         ) async throws -> QueryResult {
+            var publicationPolicy = observationPublicationPolicy
+            if case .ordinary(_) = observationPublicationPolicy {
+                publicationPolicy = .ordinary(
+                    await ordinaryMutationRelationCandidate(for: snapshot)
+                )
+            }
             let uncertaintyToken = await beginCatalogUncertaintyIfNeeded(
                 snapshot.preparationTrace
             )
@@ -3236,7 +3309,7 @@ extension Connection {
                 let result = try await executeUserSnapshot(
                     snapshot,
                     materializeRows: materializeRows,
-                    observationPublicationPolicy: observationPublicationPolicy
+                    observationPublicationPolicy: publicationPolicy
                 )
                 await finishCatalogUncertainty(uncertaintyToken)
                 return result
@@ -3324,7 +3397,8 @@ extension Connection {
             beforePending: () -> Void = {},
             requireReadOnlyResult: Bool = false,
             failClosedOnReadOnlyResultViolation: Bool = false,
-            observationPublicationPolicy: NativeObservationPublicationPolicy = .none
+            observationPublicationPolicy: NativeObservationPublicationPolicy = .none,
+            observationExecutionSubscriptionID: ObservationSubscriptionID? = nil
         ) async throws -> QueryResult {
             if cancellationPolicy == .cooperative {
                 try Task.checkCancellation()
@@ -3368,14 +3442,21 @@ extension Connection {
                 }
                 let result = try pending.execute()
                 successfulResultReadOnly = result.isReadOnly
+                if let observationExecutionSubscriptionID {
+                    await database.observationCoordinator.recordObservationExecutionForTesting(
+                        subscriptionID: observationExecutionSubscriptionID
+                    )
+                }
                 if successfulResultReadOnly == false {
                     switch observationPublicationPolicy {
                     case .none:
                         break
-                    case .ordinary:
+                    case .ordinary(let candidate):
                         guard !didPublish else { break }
                         didPublish = true
-                        await database.observationCoordinator.invalidate(.database)
+                        await database.observationCoordinator.publishOrdinaryMutation(
+                            candidate: candidate
+                        )
                     case .transaction(let reservationId):
                         if !mergeTransactionObservation(
                             reservationId,
@@ -3431,10 +3512,12 @@ extension Connection {
                     switch observationPublicationPolicy {
                     case .none:
                         break
-                    case .ordinary:
+                    case .ordinary(_):
                         guard !didPublish else { break }
                         didPublish = true
-                        await database.observationCoordinator.invalidate(.database)
+                        await database.observationCoordinator.publishOrdinaryMutation(
+                            candidate: nil
+                        )
                     case .transaction(let reservationId):
                         if !mergeTransactionObservation(
                             reservationId,
@@ -3449,16 +3532,16 @@ extension Connection {
         }
 
         /// Executes one observation refresh in an isolated native READ ONLY transaction.
-        ///
-        /// The returned dependency is analyzed from the plain SQL snapshot and the
-        /// plain SQL is never executed.
         func refreshObservation(
             authority: ConnectionAuthority,
+            subscriptionID: ObservationSubscriptionID? = nil,
             _ snapshot: PreparedQuerySnapshot
         ) async throws -> ObservationRefresh {
             try Task.checkCancellation()
             try await acquireOrdinaryLease(authority: authority)
             defer { releaseOrdinaryLease() }
+
+            let relationCandidate = await observationRelationCandidate(for: snapshot)
 
             let lifecycle = try ObservationLifecycleSnapshots()
             do {
@@ -3484,18 +3567,18 @@ extension Connection {
                     throw DatabaseError.observationRequiresReadOnlyQuery
                 }
 
-                let dependency = ObservationDependency.analyze(
-                    sql: snapshot.analysisSQL,
-                    on: nativeConnection
-                )
                 let result = try await executePreparedStatement(
                     statement,
                     materializeRows: true,
                     cancellationPolicy: .cooperative,
-                    requireReadOnlyResult: true
+                    requireReadOnlyResult: true,
+                    observationExecutionSubscriptionID: subscriptionID
                 )
                 try Task.checkCancellation()
-                refresh = ObservationRefresh(result: result, dependency: dependency)
+                refresh = ObservationRefresh(
+                    result: result,
+                    relationCandidate: relationCandidate
+                )
             } catch is CancellationError {
                 do {
                     try await rollbackObservation(

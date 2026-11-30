@@ -50,13 +50,6 @@ private func observationPoolRefreshQuery(from table: DB.Table) -> any SQLable {
 }
 
 private func dependency(
-    for table: DB.Table
-) throws -> ObservationDependency {
-    let tableName = try #require(ObservationTableName(components: [table.name]))
-    return .tables([tableName])
-}
-
-private func dependency(
     from coordinator: ObservationCoordinator,
     for id: ObservationSubscriptionID
 ) async -> ObservationDependency? {
@@ -217,7 +210,6 @@ struct ObservationPoolRefreshTests {
         let subscriptionID = try #require(dependencies.keys.first)
         #expect(dependencies[subscriptionID] == .database)
 
-        let tableDependency = try dependency(for: table)
         #expect(await fixture.runtime.observationCoordinator.invalidateForTesting(
             .tables([try #require(ObservationTableName(components: [table.name]))])
         ) == 1)
@@ -226,7 +218,7 @@ struct ObservationPoolRefreshTests {
         let firstRead = try #require(await eventReader.next(phase: .afterRefreshBeforeLeaseReturn))
         #expect(firstRead.subscriptionID == subscriptionID)
         #expect(firstRead.refresh.result == initial)
-        #expect(firstRead.refresh.dependency == tableDependency)
+        #expect(firstRead.refresh.relationCandidate == nil)
         #expect(await dependency(
             from: fixture.runtime.observationCoordinator,
             for: subscriptionID
@@ -255,7 +247,7 @@ struct ObservationPoolRefreshTests {
         let secondRead = try #require(await eventReader.next(phase: .afterRefreshBeforeLeaseReturn))
         #expect(secondRead.refresh.result == initial)
         let secondReturn = try #require(await eventReader.next(phase: .afterLeaseReturnBeforeNarrowing))
-        #expect(secondReturn.refresh.dependency == tableDependency)
+        #expect(secondReturn.refresh.relationCandidate == nil)
         #expect(await fixture.pool.activeLeaseCount == 0)
         #expect(await fixture.pool.queuedCheckoutWaiterCount == 0)
 
@@ -320,7 +312,7 @@ struct ObservationPoolRefreshTests {
         try await stopObservations([iterator], in: fixture)
     }
 
-    @Test("O07 left-to-right dependency transition catches a table-scoped invalidation")
+    @Test("O07 a view keeps database-wide coverage across replacement")
     func dependencyTransitionHasNoRegistrationGap() async throws {
         let fixture = try await makeObservationPoolRefreshFixture(maximumConnections: 4)
         let left = observationPoolRefreshTable("observation_pool_left")
@@ -345,12 +337,10 @@ struct ObservationPoolRefreshTests {
         var iterator = observation.makeAsyncIterator()
         let initial = try #require(try await iterator.next())
         #expect(initial.rows.first?["value"] == .int32(10))
-        let leftDependency = try dependency(for: left)
-        let rightDependency = try dependency(for: right)
         let initialDependencies = await fixture.runtime.observationCoordinator.dependenciesForTesting
         #expect(initialDependencies.count == 1)
         let subscriptionID = try #require(initialDependencies.keys.first)
-        #expect(initialDependencies[subscriptionID] == leftDependency)
+        #expect(initialDependencies[subscriptionID] == .database)
 
         let firstHeld = try await fixture.database.connect()
         let secondHeld = try await fixture.database.connect()
@@ -395,7 +385,7 @@ struct ObservationPoolRefreshTests {
         let stale = try #require(await eventReader.next(phase: .afterRefreshBeforeLeaseReturn))
         #expect(stale.subscriptionID == subscriptionID)
         #expect(stale.refresh.result.rows.first?["value"] == .int32(20))
-        #expect(stale.refresh.dependency == rightDependency)
+        #expect(stale.refresh.relationCandidate == nil)
         #expect(await dependency(
             from: fixture.runtime.observationCoordinator,
             for: subscriptionID
@@ -430,7 +420,7 @@ struct ObservationPoolRefreshTests {
         await control.resumeAll()
 
         let finalRefresh = try #require(await eventReader.next(phase: .afterRefreshBeforeLeaseReturn))
-        #expect(finalRefresh.refresh.dependency == rightDependency)
+        #expect(finalRefresh.refresh.relationCandidate == nil)
         #expect(finalRefresh.refresh.result.rows.first?["value"] == .int32(21))
         #expect(await dependency(
             from: fixture.runtime.observationCoordinator,
@@ -446,7 +436,7 @@ struct ObservationPoolRefreshTests {
         #expect(await dependency(
             from: fixture.runtime.observationCoordinator,
             for: subscriptionID
-        ) == rightDependency)
+        ) == .database)
 
         try await thirdHeld.release()
         await fixture.runtime.observationCoordinator.installTestControl(nil)
