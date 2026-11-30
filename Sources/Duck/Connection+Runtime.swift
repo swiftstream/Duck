@@ -195,6 +195,7 @@ private enum CatalogProofEligibility: Equatable {
 private enum NativeStatementPolicy {
     case user
     case lifecycle
+    case internalMetadataRead
 }
 
 private enum NativeCancellationPolicy: Equatable {
@@ -282,6 +283,9 @@ extension Connection {
             (@Sendable (TransactionOperationToken) async -> Void)?
         private var transactionBeginTestHook:
             (@Sendable (TransactionReservationId) async -> Void)?
+        private var relationMetadataLoadCount = 0
+        private var relationFactsBeforeInstallTestHook:
+            (@Sendable (ObservationRelationFacts) async -> Void)?
         private var lifecycleStateMachine = TransactionLifecycleStateMachine()
         private var preparedStatements: [StatementId: PreparedStatementEntry] = [:]
         private var appenders: [AppenderId: AppenderEntry] = [:]
@@ -335,6 +339,343 @@ extension Connection {
         /// Returns the count of uncertainty tokens retained after fail-closed invariant recovery.
         func retainedFailClosedCatalogUncertaintyTokenCountForTesting() -> Int {
             retainedFailClosedCatalogUncertaintyTokens.count
+        }
+
+        /// Returns relation facts from a clean epoch or proves the fully-qualified relation on this core.
+        func relationFacts(
+            for key: ObservationRelationLookupKey,
+            authority: ConnectionAuthority
+        ) async -> ObservationRelationFacts? {
+            guard transactionState == nil else {
+                return nil
+            }
+            do {
+                try await acquireOrdinaryLease(authority: authority)
+            } catch {
+                return nil
+            }
+            defer { releaseOrdinaryLease() }
+
+            guard transactionState == nil,
+                  catalogProofEligibility == .pristine,
+                  let epoch = await database.observationCoordinator.captureCleanCatalogEpoch() else {
+                return nil
+            }
+
+            if let cached = await database.observationCoordinator.cachedRelationFacts(
+                for: key,
+                expectedEpoch: epoch
+            ) {
+                return cached
+            }
+
+            guard await database.observationCoordinator.validateCurrent(epoch),
+                  transactionState == nil,
+                  catalogProofEligibility == .pristine else {
+                return nil
+            }
+
+            relationMetadataLoadCount += 1
+            return await loadRelationFacts(for: key, expectedEpoch: epoch)
+        }
+
+        /// Returns the number of metadata snapshot attempts for deterministic tests.
+        func relationMetadataLoadCountForTesting() -> Int {
+            relationMetadataLoadCount
+        }
+
+        /// Installs a one-shot pause after metadata COMMIT and before atomic cache installation.
+        func installRelationFactsBeforeInstallTestHookForTesting(
+            _ hook: (@Sendable (ObservationRelationFacts) async -> Void)?
+        ) {
+            relationFactsBeforeInstallTestHook = hook
+        }
+
+        private func loadRelationFacts(
+            for key: ObservationRelationLookupKey,
+            expectedEpoch: ObservationCatalogEpoch
+        ) async -> ObservationRelationFacts? {
+            let lifecycle: ObservationLifecycleSnapshots
+            let databaseSnapshot: PreparedQuerySnapshot
+            let tableSnapshot: PreparedQuerySnapshot
+            let columnSnapshot: PreparedQuerySnapshot
+            let triggerSnapshot: PreparedQuerySnapshot
+            do {
+                lifecycle = try ObservationLifecycleSnapshots()
+                databaseSnapshot = try PreparedQuerySnapshot(Self.relationDatabasesQuery())
+                tableSnapshot = try PreparedQuerySnapshot(Self.relationTablesQuery(for: key))
+                columnSnapshot = try PreparedQuerySnapshot(Self.relationColumnsQuery(for: key))
+                triggerSnapshot = try PreparedQuerySnapshot(Self.relationTriggersQuery(for: key))
+            } catch {
+                return nil
+            }
+
+            do {
+                let begin = try prepareNativeStatement(lifecycle.begin, policy: .lifecycle)
+                _ = try await executePreparedStatement(
+                    begin,
+                    materializeRows: false,
+                    cancellationPolicy: .definitive
+                )
+            } catch {
+                return nil
+            }
+
+            let facts: ObservationRelationFacts?
+            do {
+                let databases = try await executeMetadataRead(databaseSnapshot)
+                let tables = try await executeMetadataRead(tableSnapshot)
+                let columns = try await executeMetadataRead(columnSnapshot)
+                let triggers = try await executeMetadataRead(triggerSnapshot)
+                facts = relationFacts(
+                    for: key,
+                    epoch: expectedEpoch,
+                    databases: databases,
+                    tables: tables,
+                    columns: columns,
+                    triggers: triggers
+                )
+            } catch {
+                do {
+                    try await rollbackObservation(lifecycle.rollback, originalError: error)
+                } catch {
+                    return nil
+                }
+                return nil
+            }
+
+            do {
+                let commit = try prepareNativeStatement(lifecycle.commit, policy: .lifecycle)
+                _ = try await executePreparedStatement(
+                    commit,
+                    materializeRows: false,
+                    cancellationPolicy: .definitive
+                )
+            } catch {
+                enterFailClosed("Relation metadata READ ONLY COMMIT failed: \(lifecycleFailureMessage(error))")
+                return nil
+            }
+
+            guard let facts else {
+                return nil
+            }
+            if let hook = relationFactsBeforeInstallTestHook {
+                relationFactsBeforeInstallTestHook = nil
+                await hook(facts)
+            }
+            guard await database.observationCoordinator.installRelationFacts(
+                facts,
+                for: key,
+                expectedEpoch: expectedEpoch
+            ) else {
+                return nil
+            }
+            return facts
+        }
+
+        private func executeMetadataRead(
+            _ snapshot: PreparedQuerySnapshot
+        ) async throws -> QueryResult {
+            let statement = try prepareNativeStatement(snapshot, policy: .internalMetadataRead)
+            return try await executePreparedStatement(
+                statement,
+                materializeRows: true,
+                cancellationPolicy: .cooperative,
+                requireReadOnlyResult: true,
+                failClosedOnReadOnlyResultViolation: true,
+                observationPublicationPolicy: .none
+            )
+        }
+
+        private func relationFacts(
+            for key: ObservationRelationLookupKey,
+            epoch: ObservationCatalogEpoch,
+            databases: QueryResult,
+            tables: QueryResult,
+            columns: QueryResult,
+            triggers: QueryResult
+        ) -> ObservationRelationFacts? {
+            var nonInternalDatabases: [(name: String, oid: UInt64, type: String)] = []
+            for row in databases.rows {
+                guard let name = row.value("database_name", as: String.self),
+                      let oid = metadataOid(row, column: "database_oid"),
+                      let isInternal = row.value("internal", as: Bool.self),
+                      let type = row.value("type", as: String.self) else {
+                    return nil
+                }
+                if !isInternal {
+                    nonInternalDatabases.append((name: name, oid: oid, type: type))
+                }
+            }
+            guard nonInternalDatabases.count == 1,
+                  let database = nonInternalDatabases.first,
+                  database.name == key.catalog,
+                  database.type == "duckdb" else {
+                return nil
+            }
+
+            guard tables.rows.count == 1,
+                  let table = tables.rows.first,
+                  table.value("database_name", as: String.self) == key.catalog,
+                  table.value("schema_name", as: String.self) == key.schema,
+                  table.value("table_name", as: String.self) == key.table,
+                  metadataOid(table, column: "database_oid") == database.oid,
+                  let schemaOid = metadataOid(table, column: "schema_oid"),
+                  let tableOid = metadataOid(table, column: "table_oid"),
+                  table.value("internal", as: Bool.self) == false,
+                  table.value("temporary", as: Bool.self) == false,
+                  let hasPrimaryKey = table.value("has_primary_key", as: Bool.self),
+                  let indexCount = metadataCount(table, column: "index_count"),
+                  let columnCount = metadataCount(table, column: "column_count"),
+                  columnCount > 0,
+                  let checkConstraintCount = metadataCount(table, column: "check_constraint_count") else {
+                return nil
+            }
+
+            var columnFacts: [String: ObservationRelationColumnFacts] = [:]
+            var columnIndexes: Set<UInt64> = []
+            var columnFactsAreComplete = true
+            for row in columns.rows {
+                guard row.value("database_name", as: String.self) == key.catalog,
+                      row.value("schema_name", as: String.self) == key.schema,
+                      row.value("table_name", as: String.self) == key.table,
+                      metadataOid(row, column: "database_oid") == database.oid,
+                      metadataOid(row, column: "schema_oid") == schemaOid,
+                      metadataOid(row, column: "table_oid") == tableOid,
+                      row.value("internal", as: Bool.self) == false else {
+                    return nil
+                }
+
+                guard let name = row.value("column_name", as: String.self),
+                      !name.isEmpty,
+                      let type = row.value("data_type", as: String.self),
+                      let rawIndex = row.value("column_index", as: Int32.self),
+                      rawIndex > 0,
+                      let columnIndex = UInt64(exactly: Int64(rawIndex)),
+                      let isNullable = row.value("is_nullable", as: Bool.self),
+                      let isGenerated = row.value("is_generated", as: Bool.self) else {
+                    columnFactsAreComplete = false
+                    continue
+                }
+
+                guard columnFacts[name] == nil,
+                      columnIndexes.insert(columnIndex).inserted else {
+                    columnFactsAreComplete = false
+                    continue
+                }
+                columnFacts[name] = ObservationRelationColumnFacts(
+                    columnName: name,
+                    dataType: type,
+                    hasDefault: row.value("column_default", as: String.self) != nil,
+                    isGenerated: isGenerated,
+                    generationExpression: row.value("generation_expression", as: String.self),
+                    isNullable: isNullable,
+                    columnIndex: columnIndex
+                )
+            }
+            columnFactsAreComplete = columnFactsAreComplete
+                && UInt64(exactly: columnFacts.count) == columnCount
+                && UInt64(exactly: columnIndexes.count) == columnCount
+                && columnIndexes.allSatisfy { $0 > 0 && $0 <= columnCount }
+
+            var triggerNames: Set<String> = []
+            for row in triggers.rows {
+                guard row.value("database_name", as: String.self) == key.catalog,
+                      row.value("schema_name", as: String.self) == key.schema,
+                      row.value("table_name", as: String.self) == key.table,
+                      metadataOid(row, column: "database_oid") == database.oid,
+                      metadataOid(row, column: "schema_oid") == schemaOid,
+                      let triggerName = row.value("trigger_name", as: String.self),
+                      !triggerName.isEmpty,
+                      triggerNames.insert(triggerName).inserted,
+                      metadataOid(row, column: "trigger_oid") != nil,
+                      row.value("temporary", as: Bool.self) != nil else {
+                    return nil
+                }
+            }
+            guard let triggerCount = UInt64(exactly: triggers.rows.count) else {
+                return nil
+            }
+
+            return ObservationRelationFacts(
+                identity: ObservationCertifiedRelationIdentity(
+                    epoch: epoch,
+                    databaseName: database.name,
+                    schemaName: key.schema,
+                    tableName: key.table,
+                    databaseOid: database.oid,
+                    schemaOid: schemaOid,
+                    tableOid: tableOid
+                ),
+                columnsByName: columnFacts,
+                catalogType: database.type,
+                isInternal: false,
+                isTemporary: false,
+                isBaseTable: true,
+                columnFactsAreComplete: columnFactsAreComplete,
+                triggerCount: triggerCount,
+                checkConstraintCount: checkConstraintCount,
+                hasPrimaryKey: hasPrimaryKey,
+                indexCount: indexCount
+            )
+        }
+
+        private func metadataOid(_ row: ResultRow, column: String) -> UInt64? {
+            guard let value = row.value(column, as: Int64.self), value >= 0 else {
+                return nil
+            }
+            return UInt64(exactly: value)
+        }
+
+        private func metadataCount(_ row: ResultRow, column: String) -> UInt64? {
+            metadataOid(row, column: column)
+        }
+
+        private static func relationDatabasesQuery() -> SQLRaw {
+            """
+            SELECT database_name, database_oid, internal, type
+            FROM duckdb_databases()
+            """
+        }
+
+        private static func relationTablesQuery(
+            for key: ObservationRelationLookupKey
+        ) -> SQLRaw {
+            """
+            SELECT database_name, database_oid, schema_name, schema_oid, table_name, table_oid,
+                   internal, temporary, has_primary_key, index_count, column_count, check_constraint_count
+            FROM duckdb_tables()
+            WHERE database_name = \(bind: key.catalog)
+              AND schema_name = \(bind: key.schema)
+              AND table_name = \(bind: key.table)
+            """
+        }
+
+        private static func relationColumnsQuery(
+            for key: ObservationRelationLookupKey
+        ) -> SQLRaw {
+            """
+            SELECT database_name, database_oid, schema_name, schema_oid, table_name, table_oid,
+                   column_name, column_index, internal, column_default, is_nullable, data_type,
+                   is_generated, generation_expression
+            FROM duckdb_columns()
+            WHERE database_name = \(bind: key.catalog)
+              AND schema_name = \(bind: key.schema)
+              AND table_name = \(bind: key.table)
+            """
+        }
+
+        private static func relationTriggersQuery(
+            for key: ObservationRelationLookupKey
+        ) -> SQLRaw {
+            """
+            SELECT database_name, database_oid, schema_name, schema_oid, table_name,
+                   trigger_name, trigger_oid, temporary
+            FROM duckdb_triggers()
+            WHERE database_name = \(bind: key.catalog)
+              AND schema_name = \(bind: key.schema)
+              AND table_name = \(bind: key.table)
+            """
         }
 
         /// Injects one deterministic post-drain cleanup failure for retirement-path tests.
@@ -2956,6 +3297,21 @@ extension Connection {
                         "Internal transaction lifecycle statement was not classified as a DuckDB transaction statement."
                     )
                 }
+            case .internalMetadataRead:
+                guard !statement.isTransactionStatement else {
+                    enterFailClosed(
+                        "Internal metadata SELECT was classified as a transaction-control statement."
+                    )
+                    throw DatabaseError.invalidResult(
+                        "Internal metadata SELECT was classified as a transaction-control statement."
+                    )
+                }
+                guard statement.isReadOnly else {
+                    enterFailClosed("Internal metadata SELECT was not classified as read-only.")
+                    throw DatabaseError.invalidResult(
+                        "Internal metadata SELECT was not classified as read-only."
+                    )
+                }
             }
 
             return statement
@@ -2967,6 +3323,7 @@ extension Connection {
             cancellationPolicy: NativeCancellationPolicy,
             beforePending: () -> Void = {},
             requireReadOnlyResult: Bool = false,
+            failClosedOnReadOnlyResultViolation: Bool = false,
             observationPublicationPolicy: NativeObservationPublicationPolicy = .none
         ) async throws -> QueryResult {
             if cancellationPolicy == .cooperative {
@@ -3029,6 +3386,9 @@ extension Connection {
                     }
                 }
                 if requireReadOnlyResult, !result.isReadOnly {
+                    if failClosedOnReadOnlyResultViolation {
+                        enterFailClosed("Internal metadata SELECT returned a non-read-only native result.")
+                    }
                     throw DatabaseError.invalidResult(
                         "Observation query returned a successful non-read-only native result."
                     )

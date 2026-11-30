@@ -251,6 +251,9 @@ enum ObservationInvalidation: Equatable, Sendable {
 
 /// Owns internal observation registrations and bounded invalidation delivery for one database.
 actor ObservationCoordinator {
+    /// The fixed upper bound for cached relation proofs in one clean catalog epoch.
+    static let relationFactsCacheCapacity = 16
+
     private struct Subscription {
         var dependency: ObservationDependency
         let continuation: AsyncStream<Void>.Continuation
@@ -264,6 +267,8 @@ actor ObservationCoordinator {
     private var currentCatalogEpoch = ObservationCatalogEpoch(rawValue: 0)
     private var activeCatalogUncertaintyTokens: Set<ObservationCatalogUncertaintyToken> = []
     private var isCatalogEpochProofUsable = true
+    private var relationFactsCache: [ObservationRelationLookupKey: ObservationRelationFacts] = [:]
+    private var relationFactsCacheOrder: [ObservationRelationLookupKey] = []
     private var invalidationTestHook: (@Sendable (ObservationInvalidation) async -> Void)?
 
     /// Captures the current epoch only while every uncertainty scope is released and proof is usable.
@@ -276,6 +281,7 @@ actor ObservationCoordinator {
 
     /// Advances the catalog epoch and registers one exact uncertainty owner without publishing invalidation.
     func enterCatalogUncertainty() -> ObservationCatalogUncertaintyToken {
+        clearRelationFactsCache()
         let (nextEpoch, overflow) = currentCatalogEpoch.rawValue.addingReportingOverflow(1)
         if overflow {
             isCatalogEpochProofUsable = false
@@ -309,6 +315,64 @@ actor ObservationCoordinator {
             && currentCatalogEpoch == epoch
     }
 
+    /// Returns cached facts only while their exact epoch remains clean and current.
+    func cachedRelationFacts(
+        for key: ObservationRelationLookupKey,
+        expectedEpoch: ObservationCatalogEpoch
+    ) -> ObservationRelationFacts? {
+        guard isCatalogEpochProofUsable,
+              activeCatalogUncertaintyTokens.isEmpty,
+              currentCatalogEpoch == expectedEpoch,
+              let facts = relationFactsCache[key],
+              facts.identity.epoch == expectedEpoch,
+              facts.identity.databaseName == key.catalog,
+              facts.identity.schemaName == key.schema,
+              facts.identity.tableName == key.table,
+              facts.readEligibility else {
+            return nil
+        }
+        return facts
+    }
+
+    /// Installs facts atomically only while their exact epoch is clean and still current.
+    @discardableResult
+    func installRelationFacts(
+        _ facts: ObservationRelationFacts,
+        for key: ObservationRelationLookupKey,
+        expectedEpoch: ObservationCatalogEpoch
+    ) -> Bool {
+        guard isCatalogEpochProofUsable,
+              activeCatalogUncertaintyTokens.isEmpty,
+              currentCatalogEpoch == expectedEpoch,
+              facts.identity.epoch == expectedEpoch,
+              facts.identity.databaseName == key.catalog,
+              facts.identity.schemaName == key.schema,
+              facts.identity.tableName == key.table,
+              facts.readEligibility else {
+            return false
+        }
+
+        if relationFactsCache[key] == nil {
+            if relationFactsCacheOrder.count >= Self.relationFactsCacheCapacity {
+                let evictedKey = relationFactsCacheOrder.removeFirst()
+                relationFactsCache.removeValue(forKey: evictedKey)
+            }
+            relationFactsCacheOrder.append(key)
+        }
+        relationFactsCache[key] = facts
+        return true
+    }
+
+    /// Returns the current number of cached relation proofs for deterministic tests.
+    var relationFactsCacheCountForTesting: Int {
+        relationFactsCache.count
+    }
+
+    private func clearRelationFactsCache() {
+        relationFactsCache.removeAll(keepingCapacity: true)
+        relationFactsCacheOrder.removeAll(keepingCapacity: true)
+    }
+
     /// Returns compact proof ownership state for deterministic internal tests.
     var catalogProofStateForTesting: ObservationCatalogProofStateForTesting {
         ObservationCatalogProofStateForTesting(
@@ -325,6 +389,7 @@ actor ObservationCoordinator {
             return
         }
         currentCatalogEpoch = epoch
+        clearRelationFactsCache()
     }
 
     /// Installs one deterministic pause before the next real Observation publication.
