@@ -18,6 +18,8 @@ struct StatementTemplateSnapshot: Sendable {
     let sql: String
     let bindingLayout: [StatementBindingSource]
     let dynamicArgumentCount: Int
+    /// SQL-owned semantics from the same preparation render as `sql`.
+    let preparationTrace: SQLPreparationTrace
 
     init(_ query: any SQLable) throws {
         try self.init(query, builderState: nil)
@@ -34,7 +36,7 @@ struct StatementTemplateSnapshot: Sendable {
         _ query: any SQLable,
         builderState: StatementParameterBuilderState?
     ) throws {
-        let observed = query.prepareObservingUnsafeValues(.duck)
+        let observed = query.prepareObserving(.duck)
         guard case .complete(let occurrences) = observed.unsafeValueTrace else {
             throw DatabaseError.invalidStatementTemplate(
                 "Duck preparation did not provide complete Statement.Parameter provenance."
@@ -138,6 +140,7 @@ struct StatementTemplateSnapshot: Sendable {
         self.sql = prepared.query
         self.bindingLayout = bindingLayout
         self.dynamicArgumentCount = builderState?.parameterCount ?? 0
+        self.preparationTrace = observed.preparationTrace
     }
 }
 

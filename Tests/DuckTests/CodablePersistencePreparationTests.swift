@@ -337,6 +337,100 @@ func preparedPlaceholderAndExactBindings() throws {
     ])
 }
 
+@Test("PreparedQuerySnapshot carries an unavailable raw-query trace")
+func preparedQuerySnapshotCarriesUnavailableRawTrace() throws {
+    let snapshot = try PreparedQuerySnapshot(SQL.raw("SELECT 1"))
+
+    #expect(snapshot.sql.contains("SELECT 1"))
+    #expect(snapshot.bindings.isEmpty)
+    #expect(snapshot.preparationTrace == .unavailable)
+}
+
+@Test("RETURNING model snapshots preserve direct DML traces and sibling binding indices")
+func persistenceReturningSnapshotsPreservePreparationTrace() throws {
+    let model = PersistenceUser(
+        requiredName: "inserted",
+        id: sampleUUID,
+        age: 20,
+        createdAt: Date(timeIntervalSince1970: 42),
+        amount: Decimal(123),
+        status: .active
+    )
+    let insertQuery = try model.persistenceInsertQuery(returning: true)
+    let insertSnapshot = try PreparedQuerySnapshot(insertQuery)
+
+    #expect(insertSnapshot.sql.contains("RETURNING"))
+    guard case .complete(let insertSemantics) = insertSnapshot.preparationTrace else {
+        Issue.record("Expected complete SQL 3.2 semantics for model INSERT RETURNING *.")
+        return
+    }
+    #expect(insertSemantics.preparedBindingCount == insertSnapshot.bindings.count)
+    guard case .directInsert(let insert) = insertSemantics.statement else {
+        Issue.record("Expected direct INSERT semantics for model INSERT RETURNING *.")
+        return
+    }
+    #expect(insert.values.count == insertSnapshot.bindings.count)
+    var insertBindingIndices: [Int] = []
+    for value in insert.values {
+        guard let bindingIndex = value.bindingIndex else {
+            Issue.record("Expected every model INSERT value to retain its bind index.")
+            continue
+        }
+        insertBindingIndices.append(bindingIndex)
+        #expect(insertSnapshot.bindings.indices.contains(bindingIndex))
+    }
+    #expect(insertBindingIndices == Array(insertSnapshot.bindings.indices))
+
+    let changedModel = PersistenceUser(
+        requiredName: "before-update",
+        id: sampleUUID,
+        age: 20,
+        createdAt: Date(timeIntervalSince1970: 42),
+        amount: Decimal(123),
+        status: .active
+    )
+    changedModel.requiredName = "after-update"
+    let updateQuery = try #require(
+        try changedModel.persistenceUpdateQuery(on: \.$id, returning: true)
+    )
+    let updateSnapshot = try PreparedQuerySnapshot(updateQuery)
+
+    #expect(updateSnapshot.sql.contains("RETURNING"))
+    guard case .complete(let updateSemantics) = updateSnapshot.preparationTrace else {
+        Issue.record("Expected complete SQL 3.2 semantics for model UPDATE RETURNING *.")
+        return
+    }
+    #expect(updateSemantics.preparedBindingCount == updateSnapshot.bindings.count)
+    guard case .directUpdate(let update) = updateSemantics.statement else {
+        Issue.record("Expected direct UPDATE semantics for model UPDATE RETURNING *.")
+        return
+    }
+    var updateBindingIndices: [Int] = []
+    for assignment in update.assignments {
+        guard let bindingIndex = assignment.bindingIndex else {
+            Issue.record("Expected every model UPDATE assignment to retain its bind index.")
+            continue
+        }
+        updateBindingIndices.append(bindingIndex)
+    }
+    guard case .andEqualities(let predicate) = update.predicate else {
+        Issue.record("Expected the model UPDATE key predicate to retain its trace.")
+        return
+    }
+    for equality in predicate.equalities {
+        guard let bindingIndex = equality.bindingIndex else {
+            Issue.record("Expected the model UPDATE key to retain its bind index.")
+            continue
+        }
+        updateBindingIndices.append(bindingIndex)
+    }
+    #expect(updateBindingIndices.count == updateSnapshot.bindings.count)
+    #expect(updateBindingIndices == Array(updateSnapshot.bindings.indices))
+    for bindingIndex in updateBindingIndices {
+        #expect(updateSnapshot.bindings.indices.contains(bindingIndex))
+    }
+}
+
 @Test("PreparedModelValue.encode is never used on the ordinary prepare path")
 func preparedModelValueEncodeNotUsed() throws {
     let table = PersistenceUser.table
@@ -407,4 +501,14 @@ func statementMixedFixedAndDynamicProvenance() throws {
         snapshot.bindingLayout
             == [.fixed(.string(uniqueLiteralProbe)), .dynamic(0)]
     )
+    guard case .complete(let semantics) = snapshot.preparationTrace else {
+        Issue.record("Expected SQL preparation semantics alongside Statement provenance.")
+        return
+    }
+    #expect(semantics.preparedBindingCount == snapshot.bindingLayout.count)
+    guard case .directInsert(let insert) = semantics.statement else {
+        Issue.record("Expected the mixed fixed/dynamic template's direct INSERT trace.")
+        return
+    }
+    #expect(insert.values.compactMap(\.bindingIndex) == [0, 1])
 }

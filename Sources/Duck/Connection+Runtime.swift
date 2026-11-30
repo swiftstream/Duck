@@ -1,7 +1,7 @@
 import Foundation
 import SQL
 
-/// Owns the prepared split execution SQL, normalized bindings, and plain analysis SQL.
+/// Owns one observed preparation's execution SQL, normalized bindings, analysis SQL, and semantic trace.
 struct PreparedQuerySnapshot: Sendable {
     /// SQL sent to DuckDB for real execution.
     let sql: String
@@ -9,14 +9,18 @@ struct PreparedQuerySnapshot: Sendable {
     let bindings: [Value]
     /// SQL passed only to observation dependency analysis.
     let analysisSQL: String
+    /// SQL-owned preparation semantics from the same render as the execution SQL.
+    let preparationTrace: SQLPreparationTrace
 
-    /// Synchronously snapshots one SQLable into split execution SQL, normalized bindings, and plain analysis SQL.
+    /// Synchronously snapshots one SQLable and its same-render SQL preparation trace.
     init(_ query: any SQLable) throws {
-        let prepared = query.prepare(.duck)
+        let observed = query.prepareObserving(.duck)
+        let prepared = observed.prepared
         let split = prepared.splitted
         sql = split.query
         bindings = try split.values.map { try normalizeBinding($0) }
         analysisSQL = prepared.plain
+        preparationTrace = observed.preparationTrace
     }
 }
 

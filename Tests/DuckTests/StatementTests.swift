@@ -34,11 +34,21 @@ private func requireSendable<ValueType: Sendable>(_: ValueType.Type) {}
 func statefulTopLevelStatementTemplateUsesOneRender() throws {
     let parameters = Statement.Parameters()
     let parameter = parameters.parameter()
+    let firstTable = DB.Catalog("first_catalog").schema("first_schema").table("first_records")
+    let secondTable = DB.Catalog("second_catalog").schema("second_schema").table("second_records")
     let query = StatefulStatementTemplateValue { evaluation in
         if evaluation == 1 {
-            return SQL.select(Fn.cast(parameter, .integer) => "value").parts
+            return SQL
+                .select(firstTable.column("id"))
+                .from(firstTable)
+                .where(firstTable.column("id") == parameter)
+                .parts
         }
-        return SQL.select(Fn.cast(Int32(99), .integer) => "value").parts
+        return SQL
+            .select(secondTable.column("id"))
+            .from(secondTable)
+            .where(secondTable.column("id") == Int64(99))
+            .parts
     }
 
     let snapshot = try StatementTemplateSnapshot(query, parameters: parameters)
@@ -46,6 +56,84 @@ func statefulTopLevelStatementTemplateUsesOneRender() throws {
     #expect(query.evaluationCount == 1)
     #expect(snapshot.dynamicArgumentCount == 1)
     #expect(snapshot.bindingLayout == [.dynamic(0)])
+    #expect(snapshot.sql.contains("first_catalog"))
+    #expect(snapshot.sql.contains("second_catalog") == false)
+
+    guard case .complete(let semantics) = snapshot.preparationTrace else {
+        Issue.record("Expected the first render's SQL preparation trace.")
+        return
+    }
+    #expect(semantics.preparedBindingCount == 1)
+    guard case .directSelect(let select) = semantics.statement else {
+        Issue.record("Expected a direct SELECT trace from the first render.")
+        return
+    }
+    #expect(select.relation.catalog == "first_catalog")
+    #expect(select.relation.schema == "first_schema")
+    #expect(select.relation.table == "first_records")
+    guard case .andEqualities(let predicate) = select.predicate else {
+        Issue.record("Expected the first render's bound equality trace.")
+        return
+    }
+    #expect(predicate.equalities.compactMap(\.bindingIndex) == [0])
+}
+
+@Test("Stateful PreparedQuerySnapshot executes and traces its first render")
+func statefulPreparedQuerySnapshotUsesOneRender() throws {
+    let firstTable = DB.Catalog("Snapshot_FirstCatalog")
+        .schema("Snapshot_FirstSchema")
+        .table("Snapshot_FirstRecords")
+    let secondTable = DB.Catalog("Snapshot_SecondCatalog")
+        .schema("Snapshot_SecondSchema")
+        .table("Snapshot_SecondRecords")
+    let query = StatefulStatementTemplateValue { evaluation in
+        if evaluation == 1 {
+            return SQL
+                .select(firstTable.column("id"))
+                .from(firstTable)
+                .where(firstTable.column("id") == Int64(41))
+                .parts
+        }
+        return SQL
+            .select(secondTable.column("id"))
+            .from(secondTable)
+            .where(secondTable.column("id") == Int64(99))
+            .parts
+    }
+
+    let snapshot = try PreparedQuerySnapshot(query)
+
+    #expect(query.evaluationCount == 1)
+    #expect(snapshot.sql.contains("Snapshot_FirstCatalog"))
+    #expect(snapshot.sql.contains("Snapshot_SecondCatalog") == false)
+    #expect(snapshot.bindings == [.int64(41)])
+    guard case .complete(let semantics) = snapshot.preparationTrace else {
+        Issue.record("Expected the first render's SQL preparation trace.")
+        return
+    }
+    #expect(semantics.preparedBindingCount == snapshot.bindings.count)
+    guard case .directSelect(let select) = semantics.statement else {
+        Issue.record("Expected a direct SELECT trace from the first render.")
+        return
+    }
+    #expect(select.relation.catalog == "Snapshot_FirstCatalog")
+    #expect(select.relation.schema == "Snapshot_FirstSchema")
+    #expect(select.relation.table == "Snapshot_FirstRecords")
+    guard case .andEqualities(let predicate) = select.predicate else {
+        Issue.record("Expected the first render's bound equality trace.")
+        return
+    }
+    #expect(predicate.equalities.compactMap(\.bindingIndex) == [0])
+}
+
+@Test("Unavailable semantic trace does not reject a raw Statement template")
+func unavailableSemanticTraceKeepsRawStatementTemplateValid() throws {
+    let snapshot = try StatementTemplateSnapshot(SQL.raw("SELECT 1"))
+
+    #expect(snapshot.sql.contains("SELECT 1"))
+    #expect(snapshot.bindingLayout.isEmpty)
+    #expect(snapshot.dynamicArgumentCount == 0)
+    #expect(snapshot.preparationTrace == .unavailable)
 }
 
 @Test("Stateful nested template value is rendered once")
