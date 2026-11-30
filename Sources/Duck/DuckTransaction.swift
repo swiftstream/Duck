@@ -125,6 +125,26 @@ struct TransactionTerminalSnapshot: Sendable {
     let failure: TransactionManualFinalizerFailure?
 }
 
+/// Transfers accumulated Observation truth and its uncertainty owner through publication.
+struct TransactionTerminalPublicationOwnership: Sendable {
+    /// The invalidation that must be published for the terminal outcome.
+    let invalidation: ObservationInvalidation
+    /// The exact catalog uncertainty owner held until publication completes.
+    let uncertaintyToken: ObservationCatalogUncertaintyToken?
+}
+
+/// Captures only transaction proof lifetime state for deterministic internal tests.
+struct TransactionCatalogProofStateForTesting: Sendable {
+    /// The clean catalog epoch captured after transaction admission, when available.
+    let catalogEpochAtBegin: ObservationCatalogEpoch?
+    /// Whether later proof in this transaction must remain global.
+    let isGlobal: Bool
+    /// Whether the active transaction owns its one uncertainty token.
+    let holdsUncertaintyToken: Bool
+    /// The transaction reservation's current terminal state.
+    let terminalState: TransactionReservationTerminalState
+}
+
 enum ConnectionAdmissionLease: Equatable, Sendable {
     case ordinary
     case transaction(TransactionReservationId)
@@ -297,6 +317,12 @@ struct TransactionReservationState: Equatable, Sendable {
     private(set) var manualFinalizerFailure: TransactionManualFinalizerFailure?
     /// The monotonic Observation invalidation accumulated by transaction operations.
     private(set) var observationInvalidation: ObservationInvalidation = .none
+    /// The clean runtime catalog epoch captured after actual outer admission.
+    private(set) var precisionCatalogEpochAtBegin: ObservationCatalogEpoch?
+    /// Whether proof in this transaction must remain conservative and global.
+    private(set) var precisionIsGlobal = true
+    /// The sole uncertainty token owned by this active transaction, if any.
+    private(set) var heldCatalogUncertaintyToken: ObservationCatalogUncertaintyToken?
     private(set) var operations: [TransactionOperationId: TransactionOperationState] = [:]
     private(set) var queuedOperationIds: [TransactionOperationId] = []
     private(set) var nativeActiveOperation: TransactionOperationId?
@@ -511,6 +537,56 @@ struct TransactionReservationState: Equatable, Sendable {
     /// Merges a transaction operation's known or conservative database impact.
     mutating func mergeObservationInvalidation(_ invalidation: ObservationInvalidation) {
         observationInvalidation = observationInvalidation.merged(with: invalidation)
+    }
+
+    /// Records the clean epoch captured before native BEGIN, or keeps precision global when absent.
+    mutating func capturePrecisionCatalogEpoch(_ epoch: ObservationCatalogEpoch?) {
+        precisionCatalogEpochAtBegin = epoch
+        precisionIsGlobal = epoch == nil
+    }
+
+    /// Permanently widens this transaction's proof to global scope.
+    mutating func markPrecisionGlobal() {
+        precisionIsGlobal = true
+    }
+
+    /// Stores the sole held uncertainty token, returning false if another owner is already present.
+    @discardableResult
+    mutating func holdCatalogUncertaintyToken(
+        _ token: ObservationCatalogUncertaintyToken
+    ) -> Bool {
+        guard heldCatalogUncertaintyToken == nil else {
+            return false
+        }
+        heldCatalogUncertaintyToken = token
+        precisionIsGlobal = true
+        return true
+    }
+
+    /// Takes and clears the held token so terminal publication has one local owner.
+    mutating func takeCatalogUncertaintyToken() -> ObservationCatalogUncertaintyToken? {
+        defer { heldCatalogUncertaintyToken = nil }
+        return heldCatalogUncertaintyToken
+    }
+
+    /// Transfers accumulated invalidation and its sole token out of live reservation state.
+    mutating func takeTerminalPublicationOwnership() -> TransactionTerminalPublicationOwnership {
+        let ownership = TransactionTerminalPublicationOwnership(
+            invalidation: observationInvalidation,
+            uncertaintyToken: takeCatalogUncertaintyToken()
+        )
+        observationInvalidation = .none
+        return ownership
+    }
+
+    /// Returns compact proof lifetime state for deterministic internal tests.
+    var catalogProofStateForTesting: TransactionCatalogProofStateForTesting {
+        TransactionCatalogProofStateForTesting(
+            catalogEpochAtBegin: precisionCatalogEpochAtBegin,
+            isGlobal: precisionIsGlobal,
+            holdsUncertaintyToken: heldCatalogUncertaintyToken != nil,
+            terminalState: terminalState
+        )
     }
 
     mutating func recordRollbackOnly(

@@ -187,6 +187,11 @@ private enum ConnectionUsability {
     case unusable(String)
 }
 
+private enum CatalogProofEligibility: Equatable {
+    case pristine
+    case tainted
+}
+
 private enum NativeStatementPolicy {
     case user
     case lifecycle
@@ -258,6 +263,9 @@ extension Connection {
         private let database: Database.Runtime
         private let nativeConnection: NativeConnection
         private var usability: ConnectionUsability = .usable
+        private var catalogProofEligibility = CatalogProofEligibility.pristine
+        private var retainedFailClosedCatalogUncertaintyTokens:
+            Set<ObservationCatalogUncertaintyToken> = []
         private var poolLeaseState: ConnectionPoolLeaseStateMachine
         private var poolLeaseOwnership: ConnectionPoolLeaseOwnership = .scoped
         private var forcedPoolLeaseCleanupFailure: DatabaseError?
@@ -265,11 +273,15 @@ extension Connection {
         private var poolLeaseClosingWaiters: [CheckedContinuation<Void, Never>] = []
         private var outerAdmissionState = ConnectionAdmissionStateMachine()
         private var outerWaiters: [OuterAdmissionWaiterId: CheckedContinuation<Void, Error>] = [:]
+        private var queuedTransactionReservationWaiters:
+            [(Int, CheckedContinuation<Void, Never>)] = []
         private var transactionState: TransactionReservationState?
         private var transactionOperationWaiters: [TransactionOperationId: CheckedContinuation<Void, Error>] = [:]
         private var transactionDrainWaiter: CheckedContinuation<Void, Never>?
         private var transactionOperationRegistrationTestHook:
             (@Sendable (TransactionOperationToken) async -> Void)?
+        private var transactionBeginTestHook:
+            (@Sendable (TransactionReservationId) async -> Void)?
         private var lifecycleStateMachine = TransactionLifecycleStateMachine()
         private var preparedStatements: [StatementId: PreparedStatementEntry] = [:]
         private var appenders: [AppenderId: AppenderEntry] = [:]
@@ -300,6 +312,29 @@ extension Connection {
         /// Returns the current Connection-side Pool ownership state for coordination and tests.
         func poolLeaseStateSnapshot() -> ConnectionPoolLeaseState {
             poolLeaseState.state
+        }
+
+        /// Returns whether this native core can still carry clean catalog proof in deterministic tests.
+        func isCatalogCoreTaintedForTesting() -> Bool {
+            if case .tainted = catalogProofEligibility {
+                return true
+            }
+            return false
+        }
+
+        /// Returns the transaction's compact catalog-proof lifetime state for deterministic tests.
+        func transactionCatalogProofStateForTesting(
+            _ reservationId: TransactionReservationId
+        ) -> TransactionCatalogProofStateForTesting? {
+            guard let state = transactionState, state.id == reservationId else {
+                return nil
+            }
+            return state.catalogProofStateForTesting
+        }
+
+        /// Returns the count of uncertainty tokens retained after fail-closed invariant recovery.
+        func retainedFailClosedCatalogUncertaintyTokenCountForTesting() -> Int {
+            retainedFailClosedCatalogUncertaintyTokens.count
         }
 
         /// Injects one deterministic post-drain cleanup failure for retirement-path tests.
@@ -404,7 +439,7 @@ extension Connection {
             } else {
                 switch usability {
                 case .usable:
-                    reusable = true
+                    reusable = catalogProofEligibility == .pristine
                 case .unusable:
                     reusable = false
                 }
@@ -845,7 +880,7 @@ extension Connection {
         ) async throws -> QueryResult {
             try await acquireOrdinaryLease(authority: authority)
             defer { releaseOrdinaryLease() }
-            return try await executeUserSnapshot(
+            return try await executeUserSnapshotWithCatalogUncertainty(
                 snapshot,
                 materializeRows: true,
                 observationPublicationPolicy: .ordinary
@@ -858,7 +893,7 @@ extension Connection {
         ) async throws -> UInt64 {
             try await acquireOrdinaryLease(authority: authority)
             defer { releaseOrdinaryLease() }
-            return try await executeUserSnapshot(
+            return try await executeUserSnapshotWithCatalogUncertainty(
                 snapshot,
                 materializeRows: false,
                 observationPublicationPolicy: .ordinary
@@ -872,6 +907,10 @@ extension Connection {
         ) async throws -> Statement {
             try await acquireOrdinaryLease(authority: authority)
             defer { releaseOrdinaryLease() }
+
+            let uncertaintyToken = await beginCatalogUncertaintyIfNeeded(
+                snapshot.preparationTrace
+            )
 
             do {
                 try Task.checkCancellation()
@@ -896,16 +935,23 @@ extension Connection {
                     poolLeaseToken: try currentPoolLeaseTokenForResource(authority),
                     unusableMessage: nil
                 )
-                return Statement(
+                let installedStatement = Statement(
                     connection: connection,
                     connectionAuthority: authority,
                     id: id,
                     dynamicArgumentCount: snapshot.dynamicArgumentCount
                 )
+                await finishCatalogUncertainty(uncertaintyToken)
+                return installedStatement
             } catch is CancellationError {
+                await finishCatalogUncertainty(uncertaintyToken)
                 throw CancellationError()
             } catch let error as NativeDuckDBError {
+                await finishCatalogUncertainty(uncertaintyToken)
                 throw mapNativeError(error)
+            } catch {
+                await finishCatalogUncertainty(uncertaintyToken)
+                throw error
             }
         }
 
@@ -1713,6 +1759,7 @@ extension Connection {
                             continuation.resume()
                         case .queued:
                             outerWaiters[waiterId] = continuation
+                            resumeQueuedTransactionReservationWaiters()
                         }
                     } catch {
                         continuation.resume(throwing: error)
@@ -1732,6 +1779,52 @@ extension Connection {
                     continuation.resume(throwing: error)
                 }
                 throw error
+            }
+        }
+
+        /// Waits until the requested number of transaction reservations are queued for deterministic tests.
+        func waitForQueuedTransactionReservationCountForTesting(_ expectedCount: Int) async {
+            guard queuedTransactionReservationIdsForTesting.count < expectedCount else {
+                return
+            }
+            await withCheckedContinuation { continuation in
+                queuedTransactionReservationWaiters.append((expectedCount, continuation))
+            }
+        }
+
+        /// Returns queued transaction reservation identities for deterministic admission-order tests.
+        var queuedTransactionReservationIdsForTesting: [TransactionReservationId] {
+            outerAdmissionState.queuedRequests.compactMap { request in
+                guard case .transaction(_, let reservationId) = request else {
+                    return nil
+                }
+                return reservationId
+            }
+        }
+
+        /// Installs a one-shot pause after catalog capture and before native BEGIN for deterministic tests.
+        func installTransactionBeginTestHookForTesting(
+            _ hook: (@Sendable (TransactionReservationId) async -> Void)?
+        ) {
+            transactionBeginTestHook = hook
+        }
+
+        /// Executes one trusted lifecycle statement without updating transaction state for ambiguity tests.
+        func executeLifecycleStatementForTesting(_ snapshot: PreparedQuerySnapshot) async throws {
+            let statement = try prepareNativeStatement(snapshot, policy: .lifecycle)
+            _ = try await executePreparedStatement(
+                statement,
+                materializeRows: false,
+                cancellationPolicy: .definitive
+            )
+        }
+
+        private func resumeQueuedTransactionReservationWaiters() {
+            let queuedCount = queuedTransactionReservationIdsForTesting.count
+            let ready = queuedTransactionReservationWaiters.filter { $0.0 <= queuedCount }
+            queuedTransactionReservationWaiters.removeAll { $0.0 <= queuedCount }
+            for (_, continuation) in ready {
+                continuation.resume()
             }
         }
 
@@ -1969,6 +2062,10 @@ extension Connection {
             try await acquireTransactionNativeAdmission(token)
 
             do {
+                try await classifyTransactionSnapshot(
+                    snapshot,
+                    operationToken: token
+                )
                 let result = try await executeUserSnapshot(
                     snapshot,
                     materializeRows: true,
@@ -1998,6 +2095,10 @@ extension Connection {
             try await acquireTransactionNativeAdmission(token)
 
             do {
+                try await classifyTransactionSnapshot(
+                    snapshot,
+                    operationToken: token
+                )
                 let result = try await executeUserSnapshot(
                     snapshot,
                     materializeRows: false,
@@ -2054,6 +2155,62 @@ extension Connection {
                     continuation.resume(throwing: error)
                 }
             }
+        }
+
+        private func classifyTransactionSnapshot(
+            _ snapshot: PreparedQuerySnapshot,
+            operationToken: TransactionOperationToken
+        ) async throws {
+            guard var state = transactionState,
+                  state.id == operationToken.reservationId,
+                  state.operations[operationToken.operationId] == .nativeActive,
+                  state.nativeActiveOperation == operationToken.operationId,
+                  outerAdmissionState.lease == .transaction(operationToken.reservationId) else {
+                throw DatabaseError.transactionEnded
+            }
+
+            guard !beginsPreservingConnectionContext(snapshot.preparationTrace) else {
+                if catalogProofEligibility == .tainted {
+                    state.markPrecisionGlobal()
+                    transactionState = state
+                }
+                return
+            }
+
+            catalogProofEligibility = .tainted
+            state.markPrecisionGlobal()
+            if state.heldCatalogUncertaintyToken != nil {
+                transactionState = state
+                return
+            }
+            transactionState = state
+
+            let uncertaintyToken = await database.observationCoordinator.enterCatalogUncertainty()
+            guard var currentState = transactionState,
+                  currentState.id == operationToken.reservationId,
+                  currentState.operations[operationToken.operationId] == .nativeActive,
+                  currentState.nativeActiveOperation == operationToken.operationId,
+                  outerAdmissionState.lease == .transaction(operationToken.reservationId) else {
+                retainedFailClosedCatalogUncertaintyTokens.insert(uncertaintyToken)
+                enterFailClosed(
+                    "Transaction reservation was lost after entering catalog uncertainty."
+                )
+                throw DatabaseError.connectionUnusable(
+                    "Transaction reservation was lost after entering catalog uncertainty."
+                )
+            }
+
+            guard currentState.holdCatalogUncertaintyToken(uncertaintyToken) else {
+                retainedFailClosedCatalogUncertaintyTokens.insert(uncertaintyToken)
+                transactionState = currentState
+                enterFailClosed(
+                    "Transaction acquired more than one catalog uncertainty owner."
+                )
+                throw DatabaseError.connectionUnusable(
+                    "Transaction acquired more than one catalog uncertainty owner."
+                )
+            }
+            transactionState = currentState
         }
 
         func completeTransactionOperation(
@@ -2186,6 +2343,18 @@ extension Connection {
                     return .failed(primary: .transactionEnded, rollbackFailure: nil)
                 }
 
+                try await captureTransactionCatalogEpochAfterAdmission(reservationId)
+
+                let beginTestHook = transactionBeginTestHook
+                transactionBeginTestHook = nil
+                if let beginTestHook {
+                    await beginTestHook(reservationId)
+                }
+                guard transactionState?.id == reservationId,
+                      outerAdmissionState.lease == .transaction(reservationId) else {
+                    throw DatabaseError.transactionEnded
+                }
+
                 guard lifecycleStateMachine.beginStart(isCancelled: Task.isCancelled) else {
                     endTransactionReservation(reservationId)
                     return .cancelledBeforeStart
@@ -2212,6 +2381,41 @@ extension Connection {
                 )
                 return .failed(primary: primary, rollbackFailure: rollbackFailure)
             }
+        }
+
+        private func captureTransactionCatalogEpochAfterAdmission(
+            _ reservationId: TransactionReservationId
+        ) async throws {
+            guard var state = transactionState,
+                  state.id == reservationId,
+                  outerAdmissionState.lease == .transaction(reservationId) else {
+                throw DatabaseError.transactionEnded
+            }
+
+            state.capturePrecisionCatalogEpoch(nil)
+            transactionState = state
+            guard catalogProofEligibility == .pristine else {
+                return
+            }
+
+            let epoch = await database.observationCoordinator.captureCleanCatalogEpoch()
+            guard var currentState = transactionState,
+                  currentState.id == reservationId,
+                  outerAdmissionState.lease == .transaction(reservationId) else {
+                enterFailClosed(
+                    "Transaction reservation was lost while capturing its catalog epoch."
+                )
+                throw DatabaseError.connectionUnusable(
+                    "Transaction reservation was lost while capturing its catalog epoch."
+                )
+            }
+
+            if catalogProofEligibility == .pristine {
+                currentState.capturePrecisionCatalogEpoch(epoch)
+            } else {
+                currentState.capturePrecisionCatalogEpoch(nil)
+            }
+            transactionState = currentState
         }
 
         /// Attempts native COMMIT and applies the transaction lifecycle failure policy.
@@ -2241,7 +2445,9 @@ extension Connection {
                     ) {
                         lifecycleStateMachine.commitSchedulingAttempted()
                     }
-                    let invalidation = transactionObservationInvalidation(reservationId)
+                    let publicationOwnership = takeTransactionTerminalPublicationOwnership(
+                        reservationId
+                    )
                     if retainTerminalState {
                         completeTransactionFinalization(
                             reservationId,
@@ -2251,7 +2457,7 @@ extension Connection {
                     } else {
                         endTransactionReservation(reservationId)
                     }
-                    await publishTransactionObservation(invalidation)
+                    await publishTransactionTerminalOwnership(publicationOwnership)
                     return .committed
                 } catch {
                     let message = lifecycleFailureMessage(error)
@@ -2271,6 +2477,10 @@ extension Connection {
                         enterFailClosed(
                             "COMMIT outcome became ambiguous after native scheduling: \(message)"
                         )
+                        let publicationOwnership = takeTransactionTerminalPublicationOwnership(
+                            reservationId,
+                            invalidation: .database
+                        )
                         completeTransactionFinalization(
                             reservationId,
                             state: .finalizationFailed,
@@ -2279,12 +2489,13 @@ extension Connection {
                         if !retainTerminalState {
                             endTransactionReservation(reservationId)
                         }
-                        await database.observationCoordinator.invalidate(.database)
+                        await publishTransactionTerminalOwnership(publicationOwnership)
                         return .failed(primary: primary, rollbackFailure: nil)
                     }
                 }
             } catch let error as DatabaseError {
-                if retainTerminalState {
+                if retainTerminalState,
+                   transactionState?.heldCatalogUncertaintyToken == nil {
                     completeTransactionFinalization(
                         reservationId,
                         state: .finalizationFailed,
@@ -2294,7 +2505,8 @@ extension Connection {
                 return .failed(primary: error, rollbackFailure: nil)
             } catch {
                 let primary = DatabaseError.transactionCommit(lifecycleFailureMessage(error))
-                if retainTerminalState {
+                if retainTerminalState,
+                   transactionState?.heldCatalogUncertaintyToken == nil {
                     completeTransactionFinalization(
                         reservationId,
                         state: .finalizationFailed,
@@ -2330,7 +2542,9 @@ extension Connection {
                     materializeRows: false,
                     cancellationPolicy: .definitive
                 )
-                let invalidation = transactionObservationInvalidation(reservationId)
+                let publicationOwnership = takeTransactionTerminalPublicationOwnership(
+                    reservationId
+                )
                 if retainTerminalState {
                     completeTransactionFinalization(
                         reservationId,
@@ -2340,11 +2554,15 @@ extension Connection {
                 } else {
                     endTransactionReservation(reservationId)
                 }
-                await publishTransactionObservation(invalidation)
+                await publishTransactionTerminalOwnership(publicationOwnership)
                 return nil
             } catch {
                 let rollbackError = DatabaseError.transactionRollback(lifecycleFailureMessage(error))
                 enterFailClosed("Transaction rollback failed: \(lifecycleFailureMessage(error))")
+                let publicationOwnership = takeTransactionTerminalPublicationOwnership(
+                    reservationId,
+                    invalidation: .database
+                )
                 if retainTerminalState {
                     let failure: TransactionManualFinalizerFailure
                     if let originalError {
@@ -2363,7 +2581,7 @@ extension Connection {
                 } else {
                     endTransactionReservation(reservationId)
                 }
-                await database.observationCoordinator.invalidate(.database)
+                await publishTransactionTerminalOwnership(publicationOwnership)
                 return rollbackError
             }
         }
@@ -2374,6 +2592,12 @@ extension Connection {
             failure: TransactionManualFinalizerFailure?
         ) {
             guard var state = transactionState, state.id == reservationId else {
+                return
+            }
+            guard state.heldCatalogUncertaintyToken == nil else {
+                enterFailClosed(
+                    "Retained terminal transaction state still owns catalog uncertainty."
+                )
                 return
             }
             state.completeFinalization(terminalState, failure: failure)
@@ -2583,13 +2807,29 @@ extension Connection {
             return true
         }
 
-        /// Returns the accumulated transaction impact before terminal reservation cleanup.
-        private func transactionObservationInvalidation(
-            _ reservationId: TransactionReservationId
-        ) -> ObservationInvalidation {
-            transactionState?.id == reservationId
-                ? transactionState?.observationInvalidation ?? .database
-                : .database
+        private func takeTransactionTerminalPublicationOwnership(
+            _ reservationId: TransactionReservationId,
+            invalidation override: ObservationInvalidation? = nil
+        ) -> TransactionTerminalPublicationOwnership {
+            guard var state = transactionState, state.id == reservationId else {
+                enterFailClosed(
+                    "Transaction terminal publication lost its reservation owner."
+                )
+                return TransactionTerminalPublicationOwnership(
+                    invalidation: override ?? .database,
+                    uncertaintyToken: nil
+                )
+            }
+
+            let ownership = state.takeTerminalPublicationOwnership()
+            transactionState = state
+            guard let override else {
+                return ownership
+            }
+            return TransactionTerminalPublicationOwnership(
+                invalidation: override,
+                uncertaintyToken: ownership.uncertaintyToken
+            )
         }
 
         /// Publishes one captured transaction invalidation after definitive finalization.
@@ -2600,6 +2840,69 @@ extension Connection {
                 return
             }
             await database.observationCoordinator.invalidate(invalidation)
+        }
+
+        private func publishTransactionTerminalOwnership(
+            _ ownership: TransactionTerminalPublicationOwnership
+        ) async {
+            await publishTransactionObservation(ownership.invalidation)
+            await finishCatalogUncertainty(ownership.uncertaintyToken)
+        }
+
+        private func beginsPreservingConnectionContext(
+            _ preparationTrace: SQLPreparationTrace
+        ) -> Bool {
+            guard case .complete(let semantics) = preparationTrace else {
+                return false
+            }
+            return semantics.connectionContext == .preserving
+        }
+
+        private func beginCatalogUncertaintyIfNeeded(
+            _ preparationTrace: SQLPreparationTrace
+        ) async -> ObservationCatalogUncertaintyToken? {
+            guard !beginsPreservingConnectionContext(preparationTrace) else {
+                return nil
+            }
+
+            catalogProofEligibility = .tainted
+            return await database.observationCoordinator.enterCatalogUncertainty()
+        }
+
+        private func finishCatalogUncertainty(
+            _ token: ObservationCatalogUncertaintyToken?
+        ) async {
+            guard let token else {
+                return
+            }
+            let didRelease = await database.observationCoordinator.releaseCatalogUncertainty(token)
+            if !didRelease {
+                enterFailClosed(
+                    "Connection failed to release its exact catalog uncertainty token."
+                )
+            }
+        }
+
+        private func executeUserSnapshotWithCatalogUncertainty(
+            _ snapshot: PreparedQuerySnapshot,
+            materializeRows: Bool,
+            observationPublicationPolicy: NativeObservationPublicationPolicy
+        ) async throws -> QueryResult {
+            let uncertaintyToken = await beginCatalogUncertaintyIfNeeded(
+                snapshot.preparationTrace
+            )
+            do {
+                let result = try await executeUserSnapshot(
+                    snapshot,
+                    materializeRows: materializeRows,
+                    observationPublicationPolicy: observationPublicationPolicy
+                )
+                await finishCatalogUncertainty(uncertaintyToken)
+                return result
+            } catch {
+                await finishCatalogUncertainty(uncertaintyToken)
+                throw error
+            }
         }
 
         private func executeUserSnapshot(
@@ -2811,6 +3114,9 @@ extension Connection {
                 throw DatabaseError.transactionBegin(lifecycleFailureMessage(error))
             }
 
+            let uncertaintyToken = await beginCatalogUncertaintyIfNeeded(
+                snapshot.preparationTrace
+            )
             let refresh: ObservationRefresh
             do {
                 let statement = try prepareNativeStatement(snapshot, policy: .user)
@@ -2831,11 +3137,33 @@ extension Connection {
                 try Task.checkCancellation()
                 refresh = ObservationRefresh(result: result, dependency: dependency)
             } catch is CancellationError {
-                try await rollbackObservation(lifecycle.rollback, originalError: CancellationError())
+                do {
+                    try await rollbackObservation(
+                        lifecycle.rollback,
+                        originalError: CancellationError()
+                    )
+                } catch {
+                    if let uncertaintyToken {
+                        retainedFailClosedCatalogUncertaintyTokens.insert(uncertaintyToken)
+                    }
+                    throw error
+                }
+                await finishCatalogUncertainty(uncertaintyToken)
                 throw CancellationError()
             } catch {
                 let primary = mapObservationError(error)
-                try await rollbackObservation(lifecycle.rollback, originalError: primary)
+                do {
+                    try await rollbackObservation(
+                        lifecycle.rollback,
+                        originalError: primary
+                    )
+                } catch {
+                    if let uncertaintyToken {
+                        retainedFailClosedCatalogUncertaintyTokens.insert(uncertaintyToken)
+                    }
+                    throw error
+                }
+                await finishCatalogUncertainty(uncertaintyToken)
                 throw primary
             }
 
@@ -2848,10 +3176,14 @@ extension Connection {
                 )
             } catch {
                 let message = lifecycleFailureMessage(error)
+                if let uncertaintyToken {
+                    retainedFailClosedCatalogUncertaintyTokens.insert(uncertaintyToken)
+                }
                 enterFailClosed("Observation READ ONLY COMMIT failed: \(message)")
                 throw DatabaseError.transactionCommit(message)
             }
 
+            await finishCatalogUncertainty(uncertaintyToken)
             return refresh
         }
 
@@ -2933,9 +3265,20 @@ extension Connection {
             waiter.resume()
         }
 
-        private func endTransactionReservation(_ reservationId: TransactionReservationId) {
+        /// Ends one reservation, retaining any unexpected live token and fail-closing its Connection.
+        func endTransactionReservation(_ reservationId: TransactionReservationId) {
             guard transactionState?.id == reservationId else {
                 return
+            }
+
+            if var state = transactionState,
+               let uncertaintyToken = state.takeCatalogUncertaintyToken() {
+                transactionState = state
+                retainedFailClosedCatalogUncertaintyTokens.insert(uncertaintyToken)
+                enterFailClosed(
+                    "Transaction reservation ended with a live catalog uncertainty token."
+                )
+                transactionState = state
             }
 
             let strandedOperationWaiters = transactionOperationWaiters.values

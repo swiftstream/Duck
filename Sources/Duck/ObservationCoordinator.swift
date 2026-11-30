@@ -10,6 +10,41 @@ struct ObservationSubscriptionID: Hashable, Sendable {
     }
 }
 
+/// Identifies one monotonically increasing runtime catalog state.
+struct ObservationCatalogEpoch: Hashable, Sendable {
+    /// The checked, non-wrapping epoch value.
+    let rawValue: UInt64
+
+    /// Creates a catalog epoch value.
+    init(rawValue: UInt64) {
+        self.rawValue = rawValue
+    }
+}
+
+/// Owns one exact runtime catalog-uncertainty scope.
+struct ObservationCatalogUncertaintyToken: Hashable, Sendable {
+    /// A unique identity for this uncertainty scope.
+    let id: UUID
+    /// The catalog epoch advanced when this scope was entered.
+    let enteredAt: ObservationCatalogEpoch
+
+    /// Creates a catalog-uncertainty token at the epoch advanced by its coordinator.
+    init(enteredAt: ObservationCatalogEpoch) {
+        id = UUID()
+        self.enteredAt = enteredAt
+    }
+}
+
+/// Captures compact catalog-proof state for deterministic internal tests.
+struct ObservationCatalogProofStateForTesting: Sendable {
+    /// The current catalog epoch, including when proof has been permanently disabled.
+    let currentEpoch: ObservationCatalogEpoch
+    /// The count of exact active uncertainty-token identities.
+    let activeUncertaintyCount: Int
+    /// Whether this runtime may still capture and validate clean catalog epochs.
+    let isEpochProofUsable: Bool
+}
+
 /// Carries the bounded invalidation stream for one internal observation subscription.
 struct ObservationRegistration: Sendable {
     /// The identity used to update or unregister the subscription.
@@ -226,6 +261,78 @@ actor ObservationCoordinator {
     private var testControl: ObservationRefreshTestControl?
     private var databasePublicationCaptureArmedForTesting = false
     private var capturedDatabasePublicationMatchCountForTesting: Int?
+    private var currentCatalogEpoch = ObservationCatalogEpoch(rawValue: 0)
+    private var activeCatalogUncertaintyTokens: Set<ObservationCatalogUncertaintyToken> = []
+    private var isCatalogEpochProofUsable = true
+    private var invalidationTestHook: (@Sendable (ObservationInvalidation) async -> Void)?
+
+    /// Captures the current epoch only while every uncertainty scope is released and proof is usable.
+    func captureCleanCatalogEpoch() -> ObservationCatalogEpoch? {
+        guard isCatalogEpochProofUsable, activeCatalogUncertaintyTokens.isEmpty else {
+            return nil
+        }
+        return currentCatalogEpoch
+    }
+
+    /// Advances the catalog epoch and registers one exact uncertainty owner without publishing invalidation.
+    func enterCatalogUncertainty() -> ObservationCatalogUncertaintyToken {
+        let (nextEpoch, overflow) = currentCatalogEpoch.rawValue.addingReportingOverflow(1)
+        if overflow {
+            isCatalogEpochProofUsable = false
+        } else {
+            currentCatalogEpoch = ObservationCatalogEpoch(rawValue: nextEpoch)
+        }
+
+        var token = ObservationCatalogUncertaintyToken(enteredAt: currentCatalogEpoch)
+        while activeCatalogUncertaintyTokens.contains(token) {
+            isCatalogEpochProofUsable = false
+            token = ObservationCatalogUncertaintyToken(enteredAt: currentCatalogEpoch)
+        }
+        activeCatalogUncertaintyTokens.insert(token)
+        return token
+    }
+
+    /// Releases one exact uncertainty owner once, retaining fail-closed proof state on mismatch.
+    @discardableResult
+    func releaseCatalogUncertainty(_ token: ObservationCatalogUncertaintyToken) -> Bool {
+        guard activeCatalogUncertaintyTokens.remove(token) != nil else {
+            isCatalogEpochProofUsable = false
+            return false
+        }
+        return true
+    }
+
+    /// Validates one captured epoch atomically against active uncertainty and current proof state.
+    func validateCurrent(_ epoch: ObservationCatalogEpoch) -> Bool {
+        isCatalogEpochProofUsable
+            && activeCatalogUncertaintyTokens.isEmpty
+            && currentCatalogEpoch == epoch
+    }
+
+    /// Returns compact proof ownership state for deterministic internal tests.
+    var catalogProofStateForTesting: ObservationCatalogProofStateForTesting {
+        ObservationCatalogProofStateForTesting(
+            currentEpoch: currentCatalogEpoch,
+            activeUncertaintyCount: activeCatalogUncertaintyTokens.count,
+            isEpochProofUsable: isCatalogEpochProofUsable
+        )
+    }
+
+    /// Sets an empty coordinator's epoch for deterministic overflow coverage.
+    func setCatalogEpochForTesting(_ epoch: ObservationCatalogEpoch) {
+        guard activeCatalogUncertaintyTokens.isEmpty,
+              isCatalogEpochProofUsable else {
+            return
+        }
+        currentCatalogEpoch = epoch
+    }
+
+    /// Installs one deterministic pause before the next real Observation publication.
+    func installInvalidationTestHookForTesting(
+        _ hook: (@Sendable (ObservationInvalidation) async -> Void)?
+    ) {
+        invalidationTestHook = hook
+    }
 
     /// Registers a subscription with an initial dependency and a one-element latest-only stream.
     func register(initial dependency: ObservationDependency = .database) -> ObservationRegistration {
@@ -245,7 +352,11 @@ actor ObservationCoordinator {
     }
 
     /// Delivers one coalesced rerun signal to every active matching subscription.
-    func invalidate(_ invalidation: ObservationInvalidation) {
+    func invalidate(_ invalidation: ObservationInvalidation) async {
+        if invalidation != .none, let hook = invalidationTestHook {
+            invalidationTestHook = nil
+            await hook(invalidation)
+        }
         if invalidation == .database, databasePublicationCaptureArmedForTesting {
             capturedDatabasePublicationMatchCountForTesting = matchAndDeliver(
                 invalidation,

@@ -507,7 +507,7 @@ struct NativeConnectionRetirementTests {
 
         let events = witness.snapshot()
         #expect(physicalConnectionPeak(events) == 1)
-        #expect(events.filter { if case .disconnected = $0 { true } else { false } }.count == 1)
+        #expect(events.filter { if case .disconnected = $0 { true } else { false } }.count == 2)
         let rows = try await pool.connection { connection in
             try await SQL.select(table.column("value")).from(table).query(on: connection)
         }
@@ -517,7 +517,7 @@ struct NativeConnectionRetirementTests {
         }
         try await pool.shutdown()
         #expect(physicalConnectionPeak(witness.snapshot()) == 1)
-        #expect(witness.snapshot().filter { if case .disconnected = $0 { true } else { false } }.count == 2)
+        #expect(witness.snapshot().filter { if case .disconnected = $0 { true } else { false } }.count == 3)
     }
 
     @Test("Pool state retains failed activations and abandoned returns until retirement completes")

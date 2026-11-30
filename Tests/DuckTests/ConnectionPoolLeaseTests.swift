@@ -26,6 +26,7 @@ private actor PoolLeaseSignal {
 }
 
 private struct PoolLeaseFixture: Sendable {
+    let database: Database.Runtime
     let poolID: ConnectionPoolID
     let runtime: Connection.Runtime
     let initialToken: ConnectionPoolLeaseToken
@@ -54,6 +55,7 @@ private func makePoolLeaseFixture() throws -> PoolLeaseFixture {
         connectionID: runtime.id
     )
     return PoolLeaseFixture(
+        database: database,
         poolID: poolID,
         runtime: runtime,
         initialToken: token,
@@ -295,7 +297,7 @@ func pooledStatementDoesNotCrossLeaseBoundary() async throws {
     _ = try await fixture.runtime.returnPoolLease(second)
 }
 
-@Test("Leaked flat transaction is rolled back before pooled Connection reuse")
+@Test("Leaked flat transaction is rolled back before tainted pooled Connection retirement")
 func pooledReturnRollsBackLeakedFlatTransaction() async throws {
     let fixture = try makePoolLeaseFixture()
     let first = fixture.initialToken
@@ -323,29 +325,23 @@ func pooledReturnRollsBackLeakedFlatTransaction() async throws {
     }
 
     let outcome = try await fixture.runtime.returnPoolLease(first)
-    #expect(outcome.disposition == .reusable)
-    #expect(outcome.manualTransactionWasNotFinalized)
+    #expect(outcome.disposition == .retired)
+    #expect(outcome.manualTransactionWasNotFinalized == true)
     #expect(outcome.cleanupFailure == nil)
+    #expect(await fixture.runtime.poolLeaseStateSnapshot() == .pooledRetired(fixture.poolID))
 
-    let second = fixture.token()
-    let secondConnection = fixture.handle(for: second)
-    try await fixture.runtime.activatePoolLease(second)
-
-    let rows = try await withPoolLease(second) {
-        try await SQL
-            .select(table.column("id"))
-            .from(table)
-            .query(on: secondConnection)
-    }
+    let freshConnection = try fixture.database.connect()
+    let rows = try await SQL
+        .select(table.column("id"))
+        .from(table)
+        .query(on: freshConnection)
     #expect(rows.rows.isEmpty)
 
     await expectPoolLeaseExpired {
-        try await withPoolLease(second) {
+        try await withPoolLease(first) {
             try await transaction.rollback()
         }
     }
-
-    _ = try await fixture.runtime.returnPoolLease(second)
 }
 
 @Test("Managed transaction already active at closing reaches terminal state before reuse")
