@@ -141,6 +141,8 @@ struct TransactionCatalogProofStateForTesting: Sendable {
     let isGlobal: Bool
     /// Whether the active transaction owns its one uncertainty token.
     let holdsUncertaintyToken: Bool
+    /// The accumulated invalidation still owned by the active transaction.
+    let observationInvalidation: ObservationInvalidation
     /// The transaction reservation's current terminal state.
     let terminalState: TransactionReservationTerminalState
 }
@@ -536,7 +538,61 @@ struct TransactionReservationState: Equatable, Sendable {
 
     /// Merges a transaction operation's known or conservative database impact.
     mutating func mergeObservationInvalidation(_ invalidation: ObservationInvalidation) {
-        observationInvalidation = observationInvalidation.merged(with: invalidation)
+        guard invalidation != .none else {
+            return
+        }
+
+        guard !precisionIsGlobal else {
+            observationInvalidation = .database
+            return
+        }
+
+        let merged: ObservationInvalidation
+        switch (observationInvalidation, invalidation) {
+        case (.none, let impact), (let impact, .none):
+            merged = impact
+        case (.database, _), (_, .database):
+            merged = .database
+        case (.tables, .tables):
+            merged = .database
+        case (.tables, .certifiedRelation),
+             (.certifiedRelation, .tables),
+             (.tables, .certifiedKeyDomains),
+             (.certifiedKeyDomains, .tables):
+            merged = .database
+        case (.certifiedRelation(let left), .certifiedRelation(let right)):
+            merged = left == right ? .certifiedRelation(left) : .database
+        case (
+            .certifiedKeyDomains(let leftIdentity, let leftDomains),
+            .certifiedKeyDomains(let rightIdentity, let rightDomains)
+        ):
+            guard leftIdentity == rightIdentity else {
+                merged = .database
+                break
+            }
+
+            var sharedValuesByColumn: [ObservationCertifiedKeyColumn: Set<ObservationKeyScalar>] = [:]
+            for (column, leftValues) in leftDomains.valuesByColumn {
+                guard let rightValues = rightDomains.valuesByColumn[column] else {
+                    continue
+                }
+                sharedValuesByColumn[column] = leftValues.union(rightValues)
+            }
+
+            if let domains = ObservationKeyDomains(valuesByColumn: sharedValuesByColumn) {
+                merged = .certifiedKeyDomains(leftIdentity, domains)
+            } else {
+                merged = .certifiedRelation(leftIdentity)
+            }
+        case (.certifiedRelation(let identity), .certifiedKeyDomains(let otherIdentity, _)),
+             (.certifiedKeyDomains(let otherIdentity, _), .certifiedRelation(let identity)):
+            merged = identity == otherIdentity ? .certifiedRelation(identity) : .database
+        }
+
+        observationInvalidation = merged
+        if merged == .database {
+            precisionIsGlobal = true
+        }
     }
 
     /// Records the clean epoch captured before native BEGIN, or keeps precision global when absent.
@@ -548,6 +604,9 @@ struct TransactionReservationState: Equatable, Sendable {
     /// Permanently widens this transaction's proof to global scope.
     mutating func markPrecisionGlobal() {
         precisionIsGlobal = true
+        if observationInvalidation != .none {
+            observationInvalidation = .database
+        }
     }
 
     /// Stores the sole held uncertainty token, returning false if another owner is already present.
@@ -559,7 +618,7 @@ struct TransactionReservationState: Equatable, Sendable {
             return false
         }
         heldCatalogUncertaintyToken = token
-        precisionIsGlobal = true
+        markPrecisionGlobal()
         return true
     }
 
@@ -585,6 +644,7 @@ struct TransactionReservationState: Equatable, Sendable {
             catalogEpochAtBegin: precisionCatalogEpochAtBegin,
             isGlobal: precisionIsGlobal,
             holdsUncertaintyToken: heldCatalogUncertaintyToken != nil,
+            observationInvalidation: observationInvalidation,
             terminalState: terminalState
         )
     }

@@ -206,7 +206,7 @@ private enum NativeCancellationPolicy: Equatable {
 private enum NativeObservationPublicationPolicy: Equatable {
     case none
     case ordinary(ObservationRelationCandidate?)
-    case transaction(TransactionReservationId)
+    case transaction(TransactionReservationId, ObservationRelationCandidate?)
 }
 
 private struct ManualFinalizationAdmission {
@@ -1268,9 +1268,13 @@ extension Connection {
             )
         }
 
-        private func ordinaryMutationRelationCandidate(
+        private func directMutationProof(
             for snapshot: PreparedQuerySnapshot
-        ) async -> ObservationRelationCandidate? {
+        ) -> (
+            semantics: SQLPreparationSemantics,
+            relation: SQLPreparationRelationReference,
+            key: ObservationRelationLookupKey
+        )? {
             guard case .complete(let semantics) = snapshot.preparationTrace,
                   semantics.preparedBindingCount == snapshot.bindings.count,
                   semantics.connectionContext == .preserving else {
@@ -1288,13 +1292,88 @@ extension Connection {
             case .directSelect(_), .unavailable:
                 return nil
             }
-            guard let key = ObservationRelationLookupKey(relationReference: relation),
-                  let facts = await relationFactsUnderOrdinaryAdmission(for: key),
-                  facts.mutationEffectEligibility else {
+            guard let key = ObservationRelationLookupKey(relationReference: relation) else {
+                return nil
+            }
+            return (semantics, relation, key)
+        }
+
+        private func ordinaryMutationRelationCandidate(
+            for snapshot: PreparedQuerySnapshot
+        ) async -> ObservationRelationCandidate? {
+            guard let proof = directMutationProof(for: snapshot),
+                  let facts = await relationFactsUnderOrdinaryAdmission(for: proof.key) else {
+                return nil
+            }
+            return mutationRelationCandidate(
+                for: snapshot,
+                proof: proof,
+                facts: facts
+            )
+        }
+
+        private func transactionMutationRelationCandidate(
+            for snapshot: PreparedQuerySnapshot,
+            operationToken: TransactionOperationToken
+        ) async -> ObservationRelationCandidate? {
+            guard let state = activeTransactionState(for: operationToken),
+                  !state.precisionIsGlobal,
+                  let expectedEpoch = state.precisionCatalogEpochAtBegin else {
+                return nil
+            }
+            guard catalogProofEligibility == .pristine else {
+                markTransactionPrecisionGlobal(for: operationToken)
+                return nil
+            }
+            guard let proof = directMutationProof(for: snapshot) else {
                 return nil
             }
 
-            switch semantics.statement {
+            guard await database.observationCoordinator.validateCurrent(expectedEpoch) else {
+                markTransactionPrecisionGlobal(for: operationToken)
+                return nil
+            }
+            guard transactionMutationProofRemainsCurrent(
+                operationToken,
+                expectedEpoch: expectedEpoch
+            ) else {
+                return nil
+            }
+
+            let facts = await database.observationCoordinator.cachedRelationFacts(
+                for: proof.key,
+                expectedEpoch: expectedEpoch
+            )
+            guard transactionMutationProofRemainsCurrent(
+                operationToken,
+                expectedEpoch: expectedEpoch
+            ),
+                  let facts,
+                  facts.identity.epoch == expectedEpoch else {
+                return nil
+            }
+
+            return mutationRelationCandidate(
+                for: snapshot,
+                proof: proof,
+                facts: facts
+            )
+        }
+
+        private func mutationRelationCandidate(
+            for snapshot: PreparedQuerySnapshot,
+            proof: (
+                semantics: SQLPreparationSemantics,
+                relation: SQLPreparationRelationReference,
+                key: ObservationRelationLookupKey
+            ),
+            facts: ObservationRelationFacts
+        ) -> ObservationRelationCandidate? {
+            guard facts.mutationEffectEligibility else {
+                return nil
+            }
+
+            switch proof.semantics.statement {
             case .directInsert(let insert):
                 var valuesByColumn: [ObservationCertifiedKeyColumn: Set<ObservationKeyScalar>] = [:]
                 var seenTargetColumnNames: Set<String> = []
@@ -1413,6 +1492,52 @@ extension Connection {
             case .directSelect(_), .unavailable:
                 return nil
             }
+        }
+
+        private func activeTransactionState(
+            for operationToken: TransactionOperationToken
+        ) -> TransactionReservationState? {
+            guard let state = transactionState,
+                  state.id == operationToken.reservationId,
+                  state.operations[operationToken.operationId] == .nativeActive,
+                  state.nativeActiveOperation == operationToken.operationId,
+                  outerAdmissionState.lease == .transaction(operationToken.reservationId) else {
+                return nil
+            }
+            return state
+        }
+
+        private func transactionMutationProofRemainsCurrent(
+            _ operationToken: TransactionOperationToken,
+            expectedEpoch: ObservationCatalogEpoch
+        ) -> Bool {
+            guard var state = activeTransactionState(for: operationToken) else {
+                return false
+            }
+            guard state.precisionCatalogEpochAtBegin == expectedEpoch else {
+                state.markPrecisionGlobal()
+                transactionState = state
+                return false
+            }
+            guard !state.precisionIsGlobal else {
+                return false
+            }
+            guard catalogProofEligibility == .pristine else {
+                state.markPrecisionGlobal()
+                transactionState = state
+                return false
+            }
+            return true
+        }
+
+        private func markTransactionPrecisionGlobal(
+            for operationToken: TransactionOperationToken
+        ) {
+            guard var state = activeTransactionState(for: operationToken) else {
+                return
+            }
+            state.markPrecisionGlobal()
+            transactionState = state
         }
 
         /// Certifies one exact SQL column reference against its direct relation and D3 metadata.
@@ -2244,7 +2369,7 @@ extension Connection {
                     dynamicBindings: dynamicBindings,
                     materializeRows: materializeRows,
                     transactionOperationToken: token,
-                    observationPublicationPolicy: .transaction(token.reservationId)
+                    observationPublicationPolicy: .transaction(token.reservationId, nil)
                 )
                 completeTransactionOperation(token, failure: nil)
                 return result
@@ -2696,10 +2821,14 @@ extension Connection {
                     snapshot,
                     operationToken: token
                 )
+                let candidate = await transactionMutationRelationCandidate(
+                    for: snapshot,
+                    operationToken: token
+                )
                 let result = try await executeUserSnapshot(
                     snapshot,
                     materializeRows: true,
-                    observationPublicationPolicy: .transaction(token.reservationId)
+                    observationPublicationPolicy: .transaction(token.reservationId, candidate)
                 )
                 completeTransactionOperation(token, failure: nil)
                 return result
@@ -2729,10 +2858,14 @@ extension Connection {
                     snapshot,
                     operationToken: token
                 )
+                let candidate = await transactionMutationRelationCandidate(
+                    for: snapshot,
+                    operationToken: token
+                )
                 let result = try await executeUserSnapshot(
                     snapshot,
                     materializeRows: false,
-                    observationPublicationPolicy: .transaction(token.reservationId)
+                    observationPublicationPolicy: .transaction(token.reservationId, candidate)
                 )
                 completeTransactionOperation(token, failure: nil)
                 return result.rowsChanged
@@ -3428,12 +3561,69 @@ extension Connection {
             guard invalidation != .none else {
                 return true
             }
-            guard var state = transactionState, state.id == reservationId else {
+            guard var state = activeTransactionReservationState(reservationId) else {
                 enterFailClosed("Transaction observation impact lost its active reservation.")
                 return false
             }
             state.mergeObservationInvalidation(invalidation)
             transactionState = state
+            return true
+        }
+
+        private func activeTransactionReservationState(
+            _ reservationId: TransactionReservationId
+        ) -> TransactionReservationState? {
+            guard let state = transactionState,
+                  state.id == reservationId,
+                  outerAdmissionState.isTransactionLive(reservationId),
+                  outerAdmissionState.lease == .transaction(reservationId) else {
+                return nil
+            }
+            return state
+        }
+
+        private func accumulateTransactionMutation(
+            _ reservationId: TransactionReservationId,
+            candidate: ObservationRelationCandidate?
+        ) async -> Bool {
+            guard var state = activeTransactionReservationState(reservationId) else {
+                enterFailClosed("Transaction mutation truth boundary lost its active reservation.")
+                return false
+            }
+
+            guard let candidate,
+                  !state.precisionIsGlobal,
+                  let expectedEpoch = state.precisionCatalogEpochAtBegin,
+                  candidate.expectedEpoch == expectedEpoch,
+                  candidate.identity.epoch == expectedEpoch else {
+                state.mergeObservationInvalidation(.database)
+                transactionState = state
+                return true
+            }
+
+            let isEpochCurrent = await database.observationCoordinator.validateCurrent(expectedEpoch)
+            guard var currentState = activeTransactionReservationState(reservationId) else {
+                enterFailClosed(
+                    "Transaction mutation truth boundary lost its reservation during epoch validation."
+                )
+                return false
+            }
+            guard currentState.precisionCatalogEpochAtBegin == expectedEpoch,
+                  !currentState.precisionIsGlobal,
+                  isEpochCurrent else {
+                currentState.mergeObservationInvalidation(.database)
+                transactionState = currentState
+                return true
+            }
+
+            let invalidation: ObservationInvalidation
+            if let keyDomains = candidate.keyDomains {
+                invalidation = .certifiedKeyDomains(candidate.identity, keyDomains)
+            } else {
+                invalidation = .certifiedRelation(candidate.identity)
+            }
+            currentState.mergeObservationInvalidation(invalidation)
+            transactionState = currentState
             return true
         }
 
@@ -3466,10 +3656,23 @@ extension Connection {
         private func publishTransactionObservation(
             _ invalidation: ObservationInvalidation
         ) async {
-            guard invalidation != .none else {
+            switch invalidation {
+            case .none:
                 return
+            case .database, .tables(_):
+                await database.observationCoordinator.invalidate(.database)
+            case .certifiedRelation(let identity):
+                await database.observationCoordinator.publishOrdinaryMutation(
+                    candidate: ObservationRelationCandidate(identity: identity)
+                )
+            case .certifiedKeyDomains(let identity, let keyDomains):
+                await database.observationCoordinator.publishOrdinaryMutation(
+                    candidate: ObservationRelationCandidate(
+                        identity: identity,
+                        keyDomains: keyDomains
+                    )
+                )
             }
-            await database.observationCoordinator.invalidate(invalidation)
         }
 
         private func publishTransactionTerminalOwnership(
@@ -3679,11 +3882,12 @@ extension Connection {
                         await database.observationCoordinator.publishOrdinaryMutation(
                             candidate: candidate
                         )
-                    case .transaction(let reservationId):
-                        if !mergeTransactionObservation(
+                    case .transaction(let reservationId, let candidate):
+                        let didAccumulate = await accumulateTransactionMutation(
                             reservationId,
-                            invalidation: .database
-                        ) {
+                            candidate: candidate
+                        )
+                        if !didAccumulate {
                             await database.observationCoordinator.invalidate(.database)
                         }
                     }
@@ -3740,7 +3944,7 @@ extension Connection {
                         await database.observationCoordinator.publishOrdinaryMutation(
                             candidate: nil
                         )
-                    case .transaction(let reservationId):
+                    case .transaction(let reservationId, _):
                         if !mergeTransactionObservation(
                             reservationId,
                             invalidation: .database
