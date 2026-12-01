@@ -1,6 +1,6 @@
 ---
 name: duck-observation
-description: Use for Duck QueryObservation latest-state reactive queries, same-identifier canonical-runtime invalidation, native READ ONLY refresh safety, transaction/Appender publication boundaries, iterator cancellation, and Observation v1 non-goals.
+description: Use for Duck QueryObservation latest-state reactive queries, same-identifier canonical-runtime invalidation, native READ ONLY refresh safety, relation/key precision with conservative fallback, transaction/Appender publication boundaries, iterator cancellation, and Observation non-goals.
 license: LICENSE.txt
 ---
 
@@ -132,15 +132,27 @@ Successful ordinary execution is classified from the actual successful native re
 Conceptually:
 
 ```text
-successful read-only result     -> no mutation invalidation
-successful non-read-only result -> Database-wide invalidation
-pre-pending failure             -> no mutation invalidation
-pending attempted, no result    -> conservative Database-wide invalidation
+successful read-only result
+-> no mutation invalidation
+
+successful non-read-only result
+-> use only same-render SQL 3.2 semantic traces + current catalog proof
+-> exact fully-qualified relation impact when proven
+-> exact supported UUID/integer key domains when proven
+-> otherwise conservative Database-wide invalidation
+
+pre-pending failure
+-> no mutation invalidation
+
+pending attempted, no definitive result
+-> conservative Database-wide invalidation
 ```
 
-Do not infer mutation behavior from SQL text, statement family, or a cached install-time classification.
+Do not infer mutation behavior from rendered SQL text, statement family, a declared primary target alone, or a cached install-time classification.
 
-This same rule applies to ordinary reusable Statement execution.
+Narrow relation precision requires an exact current `catalog.schema.table` identity. Narrow key precision is deliberately bounded to exact equality domains over the accepted UUID and integer families. Incomplete qualification, unsupported semantics, ambiguous effects, stale catalog proof, type mismatch, or precision-cap overflow broadens rather than truncating or guessing.
+
+Ordinary reusable Statement execution follows the same rule, but its dynamic argument values are reconstructed and re-certified on every invocation. Do not assume a precise first execution makes later executions precise automatically.
 
 ## 9. Transactions publish at definitive finalization
 
@@ -166,21 +178,34 @@ A `DuckTransaction.appender(to:)` behaves differently. Its conservative Database
 
 Use the `duck-appender` skill when row validation, ordinary non-atomic ingestion, Transaction Appender rollback behavior, or Appender failure semantics are central.
 
-## 11. Dependency tracking is conservative where needed
+## 11. Dependency and mutation routing stay conservative outside proven precision
 
-Duck attempts table-scoped dependency tracking for safe query identities.
+Duck tracks observation dependencies conservatively and now also publishes precise mutation impact for the independently accepted cases.
 
-Successful analysis with no table dependency is a real empty dependency, not automatically a Database-wide fallback. Such queries can still match conservative Database-wide invalidation when necessary.
+Successful dependency analysis with no table dependency is a real empty dependency, not automatically a Database-wide fallback. Exact fully-qualified relation dependencies can match relation-scoped mutation impact, and supported exact UUID/integer equality domains can match key-scoped impact.
 
-Important 1.1 correctness/resource boundary: ordinary successful non-read-only query/Statement execution currently publishes Database-wide invalidation. Therefore a table-scoped observed query may still rerun after an ordinary write to an unrelated table. Equal-result suppression happens only after that refresh has executed and materialized its new `QueryResult`.
+This means two useful skips are now real implementation behavior:
 
-1.1 also does not promise column-, predicate-, or changed-row-aware invalidation. A selective `WHERE` does not by itself prove that a same-table write can skip refresh.
+```text
+write to a different certified relation
+-> unrelated relation-scoped observation may skip refresh
 
-This behavior is correctness-conservative, not a stale-state defect. Appender also publishes Database-wide for every target. Primary mutation target identity cannot prove the complete effect set, for example when a trigger writes another table. Table-, column-, predicate- and row-aware mutation precision remain deferred until a complete-effect-safe contract is independently established. The accepted 1.1 resource improvement is bounded refresh-scoped pooling and latest-state coalescing, not a measured speedup or a promise to avoid unrelated reruns.
+write to the same certified relation
+and exact supported key domain disjoint from the observation
+-> that observation may skip refresh
+```
 
-If dependency extraction, mutation-impact extraction, or identity normalization is unsafe or cannot be trusted, Duck falls back to Database-wide invalidation rather than risking a missed refresh.
+These are correctness proofs, not a general SQL optimizer contract.
 
-Do not build application logic around internal dependency-representation details.
+A selective `WHERE` by itself is not enough. Duck does not promise arbitrary column expressions, ranges, OR trees, joins, aggregates, volatile expressions, casts, collations, NULL semantics, or changed-row reasoning to receive key precision. Unsupported or incomplete query/mutation shapes fall back conservatively.
+
+Appender still publishes Database-wide for every target. A primary Appender target cannot prove trigger-transitive effects.
+
+Transaction precision is also conservative: it uses the clean catalog epoch captured at transaction admission and cached facts only. If those facts are missing or stale, the transaction broadens. Database-wide transaction impact dominates permanently until finalization.
+
+If dependency extraction, mutation-impact extraction, catalog identity, current value/type certification, or final epoch validation cannot be trusted, Duck falls back to Database-wide invalidation rather than risking a missed refresh.
+
+Do not build application correctness around whether a particular write is optimized away. Precision reduces unnecessary work only when Duck can prove irrelevance; the public correctness contract remains latest committed convergence.
 
 ## 12. Cancellation and iterator failure are local
 

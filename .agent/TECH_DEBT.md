@@ -105,19 +105,19 @@ Do not weaken the reviewed fail-close policy merely to preserve Connection reuse
 
 **Reassessment:** re-check on every relevant SQL 3.x update that expands transaction-mode support.
 
-### OBSERVATION-SCALABILITY-V1_1 — Deferred precise invalidation and workload validation (1.2)
+### OBSERVATION-SCALABILITY-V1_1 — Precise invalidation and workload validation (1.2) — CLOSED
 
-**Status:** OPEN verified scalability debt; maintainer-approved 1.2 direction, not an active implementation authorization. The coupled canonical Pool architecture objective is CLOSED. The accepted 1.1 refresh-scoped ownership model, transaction correctness, physical native Connection bound and deterministic stress/compatibility are current behavior; see PROJECT_MEMORY.md.
+**Status:** CLOSED (2026-12-02). Duck 1.2 D0-D8 implementation/evidence campaign completed, fresh whole-campaign Sol audit returned CLEAN, and GLOBAL PRIMARY accepted the exact final technical candidate at `213683086e348e777ff1e848cd2c3c5b0c356a38`.
 
-**Current limitation:** read dependencies can be analyzed and matched internally, but ordinary non-read-only query/Statement execution and Appender conservatively invalidate the Database, including trigger-transitive effects. Unrelated writes can cause redundant SQL execution/materialization and equality comparison. Equal-result suppression and newest-only pending demand reduce delivery/backlog, not all database work. This is scalability debt, not a known stale-row defect.
+**Closed behavior:** ordinary successful non-read-only execution now narrows only when complete current proof exists. Exact fully-qualified `catalog.schema.table` effects may route relation-locally; supported exact UUID/integer equality domains may narrow further to key domains. Reusable Statement values are re-certified per execution. Transactions accumulate only monotonic conservative-or-precise impact from a clean captured epoch and cache-hit facts. Unsupported, ambiguous, stale, unqualified, type-mismatched, or over-cap proof broadens to Database-wide. Appender remains deliberately Database-wide/global.
 
-**Why it matters:** high-write apps with million-row tables, many long-lived observations and expensive joins/aggregates may suffer excessive query/CPU/energy cost. Physical Connection count and pending demand are already bounded; the size and work of each result are not independent of query size.
+**Closure evidence:** deterministic real-engine coverage includes an exact 1,000,000-row lane, 10 exact observers, same-name sibling and 64 same-table disjoint writes with non-vacuous +0 routing, 10 relevant positive controls, an exact 100-observation lane with 128 zero-observation writes, 512 irrelevant writes, 100 relevant writes, 100 actual reruns, and 61,100 deterministic Database-wide matching/rerun work avoided. The existing 191-commit coalescing oracle and cancellation/rollback non-leakage remain preserved. Full Swift 6.3.3 validation passed 940 tests / 36 suites; Xcode-27 Swift 6.4 passed 951 tests / 36 suites. No timing/throughput benchmark claim is part of closure.
 
-**Evidence and boundary:** 1.1 tests establish committed-state convergence during stale refresh, rollback/cancellation isolation, conservative Appender trigger effects, four observers/max2/191 committed mutations, and native retirement correctness. They are not a full million-row benchmark or a proof of precise relevance. Structural primary target alone cannot establish a complete transitive execution-effect set.
+**Correctness boundary:** false positives remain allowed; false negatives are forbidden. Precision is not a general arbitrary predicate/changed-row solver. Anything not safely proven irrelevant falls back conservatively. Appender precision remains deferred/closed at Database-wide.
 
-**Closure condition:** independently reviewed complete-effect-safe mutation routing and conservative fallback; table-aware and finer column/predicate/changed-row relevance where proven, including joins, aggregates, views, complex/unsupported shapes and transactions/Appender. Reproducible large-data (mandatory million-row lane) and sustained high-write validation must prove no missed relevant committed updates, quantify invalidation/match/rerun/coalescing counts and resource bounds, validate cancellation/rollback and exact final state, and support separately designed workload benchmarks without arbitrary universal latency/throughput thresholds. Full validation and independent audit required. No unsafe optimization or new feature is authorized by this entry.
+**Independent acceptance:** final whole-campaign audit `D8_FINAL_ROOT_AUDIT=CLEAN_FOR_PRIMARY_TECHNICAL_ACCEPTANCE`, `FALSE_NEGATIVE_GAPS=NONE_FOUND`, `DEBT_CLOSURE_READY=YES`; GLOBAL PRIMARY then recorded `D8_PRIMARY_TECHNICAL_ACCEPTANCE=PASS`.
 
-**Cold research dossier:** `.agent/tech-debt/REACTIVE_OBSERVATION_SCALABILITY_V1_1.md` (historical ID retained, current target 1.2). Load only when this debt is promoted into active research/planning.
+**Historical research provenance:** the closed cold dossier is removed from `.agent/tech-debt/` per its mandatory lifecycle after accepted rules/evidence moved into stable owners. Detailed design/validation/audit history remains recoverable from Git and retained `.artifacts/**` evidence.
 
 ## Category B — Maintainer-Directed Deferred Capability Debt
 
