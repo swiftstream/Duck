@@ -219,6 +219,7 @@ private struct PreparedStatementEntry {
     var statement: NativePreparedStatement?
     let bindingLayout: [StatementBindingSource]
     let dynamicArgumentCount: Int
+    let preparationTrace: SQLPreparationTrace
     let authority: ConnectionAuthority
     let poolLeaseToken: ConnectionPoolLeaseToken?
     var unusableMessage: String?
@@ -1258,7 +1259,7 @@ extension Connection {
             let extraction = exactKeyDomains(
                 for: equalities,
                 relation: select.relation,
-                snapshot: snapshot,
+                bindings: snapshot.bindings,
                 facts: facts
             )
             return relationCandidate(
@@ -1269,14 +1270,15 @@ extension Connection {
         }
 
         private func directMutationProof(
-            for snapshot: PreparedQuerySnapshot
+            preparationTrace: SQLPreparationTrace,
+            bindingCount: Int
         ) -> (
             semantics: SQLPreparationSemantics,
             relation: SQLPreparationRelationReference,
             key: ObservationRelationLookupKey
         )? {
-            guard case .complete(let semantics) = snapshot.preparationTrace,
-                  semantics.preparedBindingCount == snapshot.bindings.count,
+            guard case .complete(let semantics) = preparationTrace,
+                  semantics.preparedBindingCount == bindingCount,
                   semantics.connectionContext == .preserving else {
                 return nil
             }
@@ -1301,15 +1303,109 @@ extension Connection {
         private func ordinaryMutationRelationCandidate(
             for snapshot: PreparedQuerySnapshot
         ) async -> ObservationRelationCandidate? {
-            guard let proof = directMutationProof(for: snapshot),
+            guard let proof = directMutationProof(
+                preparationTrace: snapshot.preparationTrace,
+                bindingCount: snapshot.bindings.count
+            ),
                   let facts = await relationFactsUnderOrdinaryAdmission(for: proof.key) else {
                 return nil
             }
             return mutationRelationCandidate(
-                for: snapshot,
+                bindings: snapshot.bindings,
                 proof: proof,
                 facts: facts
             )
+        }
+
+        private func ordinaryStatementMutationRelationCandidate(
+            preparationTrace: SQLPreparationTrace,
+            bindingLayout: [StatementBindingSource],
+            bindings: [Value]
+        ) async -> ObservationRelationCandidate? {
+            guard bindingLayout.count == bindings.count,
+                  let proof = directMutationProof(
+                    preparationTrace: preparationTrace,
+                    bindingCount: bindings.count
+                  ),
+                  let facts = await relationFactsUnderOrdinaryAdmission(for: proof.key),
+                  facts.mutationEffectEligibility,
+                  dynamicStatementSlotsHaveExactTypes(
+                    semantics: proof.semantics,
+                    relation: proof.relation,
+                    bindingLayout: bindingLayout,
+                    bindings: bindings,
+                    facts: facts
+                  ) else {
+                return nil
+            }
+
+            return mutationRelationCandidate(
+                bindings: bindings,
+                proof: proof,
+                facts: facts
+            )
+        }
+
+        private func dynamicStatementSlotsHaveExactTypes(
+            semantics: SQLPreparationSemantics,
+            relation: SQLPreparationRelationReference,
+            bindingLayout: [StatementBindingSource],
+            bindings: [Value],
+            facts: ObservationRelationFacts
+        ) -> Bool {
+            var columnsByBindingIndex: [Int: [SQLPreparationColumnReference]] = [:]
+
+            func record(_ bindingIndex: Int?, column: SQLPreparationColumnReference) {
+                guard let bindingIndex else {
+                    return
+                }
+                columnsByBindingIndex[bindingIndex, default: []].append(column)
+            }
+
+            switch semantics.statement {
+            case .directInsert(let insert):
+                for value in insert.values {
+                    record(value.bindingIndex, column: value.column)
+                }
+            case .directUpdate(let update):
+                for assignment in update.assignments {
+                    record(assignment.bindingIndex, column: assignment.column)
+                }
+                if case .andEqualities(let conjunction) = update.predicate {
+                    for equality in conjunction.equalities {
+                        record(equality.bindingIndex, column: equality.column)
+                    }
+                }
+            case .directDelete(let delete):
+                if case .andEqualities(let conjunction) = delete.predicate {
+                    for equality in conjunction.equalities {
+                        record(equality.bindingIndex, column: equality.column)
+                    }
+                }
+            case .directSelect(_), .unavailable:
+                return false
+            }
+
+            for (slot, source) in bindingLayout.enumerated() {
+                guard case .dynamic(_) = source else {
+                    continue
+                }
+                guard bindings.indices.contains(slot),
+                      let columns = columnsByBindingIndex[slot],
+                      columns.count == 1,
+                      let column = certifiedKeyColumn(
+                        columns[0],
+                        relation: relation,
+                        facts: facts
+                      ),
+                      ObservationKeyScalar(
+                        value: bindings[slot],
+                        dataType: column.dataType
+                      ) != nil else {
+                    return false
+                }
+            }
+            return true
         }
 
         private func transactionMutationRelationCandidate(
@@ -1325,7 +1421,10 @@ extension Connection {
                 markTransactionPrecisionGlobal(for: operationToken)
                 return nil
             }
-            guard let proof = directMutationProof(for: snapshot) else {
+            guard let proof = directMutationProof(
+                preparationTrace: snapshot.preparationTrace,
+                bindingCount: snapshot.bindings.count
+            ) else {
                 return nil
             }
 
@@ -1354,14 +1453,76 @@ extension Connection {
             }
 
             return mutationRelationCandidate(
-                for: snapshot,
+                bindings: snapshot.bindings,
+                proof: proof,
+                facts: facts
+            )
+        }
+
+        private func transactionStatementMutationRelationCandidate(
+            preparationTrace: SQLPreparationTrace,
+            bindingLayout: [StatementBindingSource],
+            bindings: [Value],
+            operationToken: TransactionOperationToken
+        ) async -> ObservationRelationCandidate? {
+            guard bindingLayout.count == bindings.count,
+                  let state = activeTransactionState(for: operationToken),
+                  !state.precisionIsGlobal,
+                  let expectedEpoch = state.precisionCatalogEpochAtBegin else {
+                return nil
+            }
+            guard catalogProofEligibility == .pristine else {
+                markTransactionPrecisionGlobal(for: operationToken)
+                return nil
+            }
+            guard let proof = directMutationProof(
+                preparationTrace: preparationTrace,
+                bindingCount: bindings.count
+            ) else {
+                return nil
+            }
+
+            guard await database.observationCoordinator.validateCurrent(expectedEpoch) else {
+                markTransactionPrecisionGlobal(for: operationToken)
+                return nil
+            }
+            guard transactionMutationProofRemainsCurrent(
+                operationToken,
+                expectedEpoch: expectedEpoch
+            ) else {
+                return nil
+            }
+
+            let facts = await database.observationCoordinator.cachedRelationFacts(
+                for: proof.key,
+                expectedEpoch: expectedEpoch
+            )
+            guard transactionMutationProofRemainsCurrent(
+                operationToken,
+                expectedEpoch: expectedEpoch
+            ),
+                  let facts,
+                  facts.identity.epoch == expectedEpoch,
+                  facts.mutationEffectEligibility,
+                  dynamicStatementSlotsHaveExactTypes(
+                    semantics: proof.semantics,
+                    relation: proof.relation,
+                    bindingLayout: bindingLayout,
+                    bindings: bindings,
+                    facts: facts
+                  ) else {
+                return nil
+            }
+
+            return mutationRelationCandidate(
+                bindings: bindings,
                 proof: proof,
                 facts: facts
             )
         }
 
         private func mutationRelationCandidate(
-            for snapshot: PreparedQuerySnapshot,
+            bindings: [Value],
             proof: (
                 semantics: SQLPreparationSemantics,
                 relation: SQLPreparationRelationReference,
@@ -1393,9 +1554,9 @@ extension Connection {
                         return ObservationRelationCandidate(identity: facts.identity)
                     }
                     guard let bindingIndex = value.bindingIndex,
-                          snapshot.bindings.indices.contains(bindingIndex),
+                          bindings.indices.contains(bindingIndex),
                           let exactValue = ObservationKeyScalar(
-                            value: snapshot.bindings[bindingIndex],
+                            value: bindings[bindingIndex],
                             dataType: column.dataType
                           ) else {
                         continue
@@ -1418,7 +1579,7 @@ extension Connection {
                 let oldDomains = exactKeyDomains(
                     for: conjunction.equalities,
                     relation: update.relation,
-                    snapshot: snapshot,
+                    bindings: bindings,
                     facts: facts
                 )
                 guard !oldDomains.exceededCap else {
@@ -1451,9 +1612,9 @@ extension Connection {
                             facts: facts
                           ) == column,
                           let bindingIndex = assignment.bindingIndex,
-                          snapshot.bindings.indices.contains(bindingIndex),
+                          bindings.indices.contains(bindingIndex),
                           let newValue = ObservationKeyScalar(
-                            value: snapshot.bindings[bindingIndex],
+                            value: bindings[bindingIndex],
                             dataType: column.dataType
                           ) else {
                         impactDomains.removeValue(forKey: column)
@@ -1480,7 +1641,7 @@ extension Connection {
                 let extraction = exactKeyDomains(
                     for: conjunction.equalities,
                     relation: delete.relation,
-                    snapshot: snapshot,
+                    bindings: bindings,
                     facts: facts
                 )
                 return relationCandidate(
@@ -1588,7 +1749,7 @@ extension Connection {
         private func exactKeyDomains(
             for equalities: [SQLPreparationEquality],
             relation: SQLPreparationRelationReference,
-            snapshot: PreparedQuerySnapshot,
+            bindings: [Value],
             facts: ObservationRelationFacts
         ) -> (
             valuesByColumn: [ObservationCertifiedKeyColumn: Set<ObservationKeyScalar>],
@@ -1602,9 +1763,9 @@ extension Connection {
                     facts: facts
                 ),
                       let bindingIndex = equality.bindingIndex,
-                      snapshot.bindings.indices.contains(bindingIndex),
+                      bindings.indices.contains(bindingIndex),
                       let exactValue = ObservationKeyScalar(
-                        value: snapshot.bindings[bindingIndex],
+                        value: bindings[bindingIndex],
                         dataType: column.dataType
                       ) else {
                     continue
@@ -1686,6 +1847,7 @@ extension Connection {
                     statement: nativeStatement,
                     bindingLayout: snapshot.bindingLayout,
                     dynamicArgumentCount: snapshot.dynamicArgumentCount,
+                    preparationTrace: snapshot.preparationTrace,
                     authority: authority,
                     poolLeaseToken: try currentPoolLeaseTokenForResource(authority),
                     unusableMessage: nil
@@ -2425,6 +2587,55 @@ extension Connection {
                     )
                 }
 
+                var concreteBindings: [Value] = []
+                concreteBindings.reserveCapacity(entry.bindingLayout.count)
+                for source in entry.bindingLayout {
+                    switch source {
+                    case .fixed(let value):
+                        concreteBindings.append(value)
+                    case .dynamic(let index):
+                        guard dynamicBindings.indices.contains(index) else {
+                            throw DatabaseError.invalidResult(
+                                "Reusable statement binding layout referenced an unavailable dynamic argument."
+                            )
+                        }
+                        concreteBindings.append(dynamicBindings[index])
+                    }
+                }
+
+                var resolvedPublicationPolicy = observationPublicationPolicy
+                if case .ordinary = observationPublicationPolicy {
+                    let candidate: ObservationRelationCandidate?
+                    if entry.bindingLayout.count == concreteBindings.count,
+                       statement.parameterCount == concreteBindings.count {
+                        candidate = await ordinaryStatementMutationRelationCandidate(
+                            preparationTrace: entry.preparationTrace,
+                            bindingLayout: entry.bindingLayout,
+                            bindings: concreteBindings
+                        )
+                    } else {
+                        candidate = nil
+                    }
+                    resolvedPublicationPolicy = .ordinary(candidate)
+                }
+                if case .transaction(let reservationId, _) = observationPublicationPolicy {
+                    let candidate: ObservationRelationCandidate?
+                    if entry.bindingLayout.count == concreteBindings.count,
+                       statement.parameterCount == concreteBindings.count,
+                       let operationToken = transactionOperationToken,
+                       operationToken.reservationId == reservationId {
+                        candidate = await transactionStatementMutationRelationCandidate(
+                            preparationTrace: entry.preparationTrace,
+                            bindingLayout: entry.bindingLayout,
+                            bindings: concreteBindings,
+                            operationToken: operationToken
+                        )
+                    } else {
+                        candidate = nil
+                    }
+                    resolvedPublicationPolicy = .transaction(reservationId, candidate)
+                }
+
                 do {
                     try statement.clearBindings()
                 } catch let error as NativeDuckDBError {
@@ -2435,19 +2646,7 @@ extension Connection {
                     throw DatabaseError.statementUnusable(message)
                 }
 
-                for (offset, source) in entry.bindingLayout.enumerated() {
-                    let binding: Value
-                    switch source {
-                    case .fixed(let value):
-                        binding = value
-                    case .dynamic(let index):
-                        guard dynamicBindings.indices.contains(index) else {
-                            throw DatabaseError.invalidResult(
-                                "Reusable statement binding layout referenced an unavailable dynamic argument."
-                            )
-                        }
-                        binding = dynamicBindings[index]
-                    }
+                for (offset, binding) in concreteBindings.enumerated() {
                     try statement.bind(binding, at: offset + 1)
                 }
 
@@ -2455,7 +2654,7 @@ extension Connection {
                     statement,
                     materializeRows: materializeRows,
                     cancellationPolicy: .cooperative,
-                    observationPublicationPolicy: observationPublicationPolicy
+                    observationPublicationPolicy: resolvedPublicationPolicy
                 )
             } catch is CancellationError {
                 throw CancellationError()

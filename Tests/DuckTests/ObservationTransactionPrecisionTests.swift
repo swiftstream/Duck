@@ -1151,8 +1151,8 @@ struct ObservationTransactionPrecisionTests {
         await coordinator.installTestControl(nil)
     }
 
-    @Test("D6 P10 mutating reusable Statement remains database-wide inside a transaction")
-    func reusableStatementMutationRemainsDatabaseWideInsideTransaction() async throws {
+    @Test("D7 P10 reusable Statement accumulates exact key domains inside a transaction")
+    func reusableStatementMutationAccumulatesExactKeyDomainsInsideTransaction() async throws {
         let fixture = try await makeLiveTransactionPrecisionFixture()
         let coordinator = fixture.database.observationCoordinator
         await coordinator.installTestControl(ObservationRefreshTestControl())
@@ -1176,17 +1176,32 @@ struct ObservationTransactionPrecisionTests {
                 transaction.reservationId
             )
         )
-        #expect(state.observationInvalidation == .database)
-        #expect(state.isGlobal)
+        guard case .certifiedKeyDomains(let identity, let domains) = state.observationInvalidation else {
+            Issue.record("Expected the transaction Statement to accumulate its current key domain precisely.")
+            try await transaction.rollback()
+            return
+        }
+        let expectedIdentity = try #require(warmed.identitiesByTable[fixture.cachedTable.name])
+        let idColumn = ObservationCertifiedKeyColumn(
+            columnName: "id",
+            columnIndex: 1,
+            dataType: "UUID"
+        )
+        let expectedDomains = try #require(
+            ObservationKeyDomains(valuesByColumn: [idColumn: [.uuid(firstID), .uuid(statementID)]])
+        )
+        #expect(identity == expectedIdentity)
+        #expect(domains == expectedDomains)
+        #expect(!state.isGlobal)
         let impactCapture = TransactionPrecisionImpactCapture()
         await coordinator.installInvalidationTestHookForTesting { impact in
             await impactCapture.record(impact)
         }
         #expect(await coordinator.armPublicationRouteCaptureForTesting())
         try await transaction.commit()
-        #expect(await impactCapture.impact() == .database)
+        #expect(await impactCapture.impact() == .certifiedKeyDomains(expectedIdentity, expectedDomains))
         let publication = try #require(await coordinator.takePublicationRouteCaptureForTesting())
-        #expect(publication.kind == .database)
+        #expect(publication.kind == .certifiedKeyDomains)
         await coordinator.installInvalidationTestHookForTesting(nil)
         await coordinator.installTestControl(nil)
     }
