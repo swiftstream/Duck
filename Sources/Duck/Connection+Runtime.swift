@@ -1238,11 +1238,12 @@ extension Connection {
             case .unavailable:
                 return nil
             }
+            let equalities: [SQLPreparationEquality]?
             switch select.predicate {
             case .none:
-                break
+                equalities = nil
             case .andEqualities(let conjunction) where !conjunction.hasUnrepresentedEqualities:
-                break
+                equalities = conjunction.equalities
             case .andEqualities(_), .unavailable:
                 return nil
             }
@@ -1251,7 +1252,20 @@ extension Connection {
                   facts.readEligibility else {
                 return nil
             }
-            return ObservationRelationCandidate(identity: facts.identity)
+            guard let equalities else {
+                return ObservationRelationCandidate(identity: facts.identity)
+            }
+            let extraction = exactKeyDomains(
+                for: equalities,
+                relation: select.relation,
+                snapshot: snapshot,
+                facts: facts
+            )
+            return relationCandidate(
+                identity: facts.identity,
+                valuesByColumn: extraction.valuesByColumn,
+                exceededCap: extraction.exceededCap
+            )
         }
 
         private func ordinaryMutationRelationCandidate(
@@ -1279,7 +1293,206 @@ extension Connection {
                   facts.mutationEffectEligibility else {
                 return nil
             }
-            return ObservationRelationCandidate(identity: facts.identity)
+
+            switch semantics.statement {
+            case .directInsert(let insert):
+                var valuesByColumn: [ObservationCertifiedKeyColumn: Set<ObservationKeyScalar>] = [:]
+                var seenTargetColumnNames: Set<String> = []
+                var seenCertifiedColumns: Set<ObservationCertifiedKeyColumn> = []
+                for value in insert.values {
+                    guard seenTargetColumnNames.insert(value.column.column).inserted else {
+                        return ObservationRelationCandidate(identity: facts.identity)
+                    }
+                    guard let column = certifiedKeyColumn(
+                        value.column,
+                        relation: insert.relation,
+                        facts: facts
+                    ) else {
+                        continue
+                    }
+                    guard seenCertifiedColumns.insert(column).inserted else {
+                        return ObservationRelationCandidate(identity: facts.identity)
+                    }
+                    guard let bindingIndex = value.bindingIndex,
+                          snapshot.bindings.indices.contains(bindingIndex),
+                          let exactValue = ObservationKeyScalar(
+                            value: snapshot.bindings[bindingIndex],
+                            dataType: column.dataType
+                          ) else {
+                        continue
+                    }
+                    guard addKeyValue(exactValue, for: column, to: &valuesByColumn) else {
+                        return ObservationRelationCandidate(identity: facts.identity)
+                    }
+                }
+                return relationCandidate(
+                    identity: facts.identity,
+                    valuesByColumn: valuesByColumn,
+                    exceededCap: false
+                )
+
+            case .directUpdate(let update):
+                guard case .andEqualities(let conjunction) = update.predicate,
+                      !conjunction.hasUnrepresentedEqualities else {
+                    return ObservationRelationCandidate(identity: facts.identity)
+                }
+                let oldDomains = exactKeyDomains(
+                    for: conjunction.equalities,
+                    relation: update.relation,
+                    snapshot: snapshot,
+                    facts: facts
+                )
+                guard !oldDomains.exceededCap else {
+                    return ObservationRelationCandidate(identity: facts.identity)
+                }
+                var impactDomains = oldDomains.valuesByColumn
+                for (column, oldValues) in oldDomains.valuesByColumn {
+                    let assignments = update.assignments.filter {
+                        $0.column.column == column.columnName
+                    }
+                    guard !assignments.isEmpty else {
+                        continue
+                    }
+                    guard assignments.count == 1 else {
+                        return ObservationRelationCandidate(identity: facts.identity)
+                    }
+                    guard let assignment = assignments.first,
+                          certifiedKeyColumn(
+                            assignment.column,
+                            relation: update.relation,
+                            facts: facts
+                          ) == column,
+                          let bindingIndex = assignment.bindingIndex,
+                          snapshot.bindings.indices.contains(bindingIndex),
+                          let newValue = ObservationKeyScalar(
+                            value: snapshot.bindings[bindingIndex],
+                            dataType: column.dataType
+                          ) else {
+                        impactDomains.removeValue(forKey: column)
+                        continue
+                    }
+                    var values = oldValues
+                    values.insert(newValue)
+                    impactDomains[column] = values
+                    guard ObservationKeyDomains(valuesByColumn: impactDomains) != nil else {
+                        return ObservationRelationCandidate(identity: facts.identity)
+                    }
+                }
+                return relationCandidate(
+                    identity: facts.identity,
+                    valuesByColumn: impactDomains,
+                    exceededCap: false
+                )
+
+            case .directDelete(let delete):
+                guard case .andEqualities(let conjunction) = delete.predicate,
+                      !conjunction.hasUnrepresentedEqualities else {
+                    return ObservationRelationCandidate(identity: facts.identity)
+                }
+                let extraction = exactKeyDomains(
+                    for: conjunction.equalities,
+                    relation: delete.relation,
+                    snapshot: snapshot,
+                    facts: facts
+                )
+                return relationCandidate(
+                    identity: facts.identity,
+                    valuesByColumn: extraction.valuesByColumn,
+                    exceededCap: extraction.exceededCap
+                )
+
+            case .directSelect(_), .unavailable:
+                return nil
+            }
+        }
+
+        /// Certifies one exact SQL column reference against its direct relation and D3 metadata.
+        private func certifiedKeyColumn(
+            _ reference: SQLPreparationColumnReference,
+            relation: SQLPreparationRelationReference,
+            facts: ObservationRelationFacts
+        ) -> ObservationCertifiedKeyColumn? {
+            guard facts.columnFactsAreComplete,
+                  !reference.column.isEmpty,
+                  reference.catalog.map({ $0 == relation.catalog }) ?? true,
+                  reference.schema.map({ $0 == relation.schema }) ?? true,
+                  reference.table.map({ $0 == relation.table }) ?? true,
+                  let column = facts.columnsByName[reference.column],
+                  column.columnName == reference.column else {
+                return nil
+            }
+            return ObservationCertifiedKeyColumn(
+                columnName: column.columnName,
+                columnIndex: column.columnIndex,
+                dataType: column.dataType
+            )
+        }
+
+        /// Adds one exact value while preserving every frozen cap without truncation.
+        private func addKeyValue(
+            _ value: ObservationKeyScalar,
+            for column: ObservationCertifiedKeyColumn,
+            to valuesByColumn: inout [ObservationCertifiedKeyColumn: Set<ObservationKeyScalar>]
+        ) -> Bool {
+            if valuesByColumn[column] == nil,
+               valuesByColumn.count >= ObservationKeyDomains.maximumRestrictedColumns {
+                return false
+            }
+            var values = valuesByColumn[column] ?? []
+            values.insert(value)
+            guard values.count <= ObservationKeyDomains.maximumValuesPerColumn else {
+                return false
+            }
+            valuesByColumn[column] = values
+            let totalValues = valuesByColumn.values.reduce(into: 0) { total, domain in
+                total += domain.count
+            }
+            return totalValues <= ObservationKeyDomains.maximumTotalValues
+        }
+
+        /// Extracts only exact supported values from the same-render equality bindings.
+        private func exactKeyDomains(
+            for equalities: [SQLPreparationEquality],
+            relation: SQLPreparationRelationReference,
+            snapshot: PreparedQuerySnapshot,
+            facts: ObservationRelationFacts
+        ) -> (
+            valuesByColumn: [ObservationCertifiedKeyColumn: Set<ObservationKeyScalar>],
+            exceededCap: Bool
+        ) {
+            var valuesByColumn: [ObservationCertifiedKeyColumn: Set<ObservationKeyScalar>] = [:]
+            for equality in equalities {
+                guard let column = certifiedKeyColumn(
+                    equality.column,
+                    relation: relation,
+                    facts: facts
+                ),
+                      let bindingIndex = equality.bindingIndex,
+                      snapshot.bindings.indices.contains(bindingIndex),
+                      let exactValue = ObservationKeyScalar(
+                        value: snapshot.bindings[bindingIndex],
+                        dataType: column.dataType
+                      ) else {
+                    continue
+                }
+                guard addKeyValue(exactValue, for: column, to: &valuesByColumn) else {
+                    return (valuesByColumn: [:], exceededCap: true)
+                }
+            }
+            return (valuesByColumn: valuesByColumn, exceededCap: false)
+        }
+
+        /// Falls back to the D4 relation-whole form when no complete bounded domain survives.
+        private func relationCandidate(
+            identity: ObservationCertifiedRelationIdentity,
+            valuesByColumn: [ObservationCertifiedKeyColumn: Set<ObservationKeyScalar>],
+            exceededCap: Bool
+        ) -> ObservationRelationCandidate {
+            guard !exceededCap,
+                  let keyDomains = ObservationKeyDomains(valuesByColumn: valuesByColumn) else {
+                return ObservationRelationCandidate(identity: identity)
+            }
+            return ObservationRelationCandidate(identity: identity, keyDomains: keyDomains)
         }
 
         private func executeOrdinaryQuery(

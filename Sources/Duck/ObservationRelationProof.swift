@@ -45,17 +45,123 @@ struct ObservationCertifiedRelationIdentity: Hashable, Sendable {
     let tableOid: UInt64
 }
 
+/// One scalar value whose Swift storage exactly matches a supported DuckDB key type.
+enum ObservationKeyScalar: Hashable, Sendable {
+    /// A native DuckDB UUID value.
+    case uuid(UUID)
+    /// An exact signed eight-bit integer value.
+    case int8(Int8)
+    /// An exact signed sixteen-bit integer value.
+    case int16(Int16)
+    /// An exact signed thirty-two-bit integer value.
+    case int32(Int32)
+    /// An exact signed sixty-four-bit integer value.
+    case int64(Int64)
+    /// An exact unsigned eight-bit integer value.
+    case uint8(UInt8)
+    /// An exact unsigned sixteen-bit integer value.
+    case uint16(UInt16)
+    /// An exact unsigned thirty-two-bit integer value.
+    case uint32(UInt32)
+    /// An exact unsigned sixty-four-bit integer value.
+    case uint64(UInt64)
+
+    /// Creates a key value only for the frozen exact Swift-storage/native-type pair.
+    init?(value: Value, dataType: String) {
+        switch (value.storage, dataType) {
+        case (.uuid(let value), "UUID"):
+            self = .uuid(value)
+        case (.int8(let value), "TINYINT"):
+            self = .int8(value)
+        case (.int16(let value), "SMALLINT"):
+            self = .int16(value)
+        case (.int32(let value), "INTEGER"):
+            self = .int32(value)
+        case (.int64(let value), "BIGINT"):
+            self = .int64(value)
+        case (.uint8(let value), "UTINYINT"):
+            self = .uint8(value)
+        case (.uint16(let value), "USMALLINT"):
+            self = .uint16(value)
+        case (.uint32(let value), "UINTEGER"):
+            self = .uint32(value)
+        case (.uint64(let value), "UBIGINT"):
+            self = .uint64(value)
+        default:
+            return nil
+        }
+    }
+}
+
+/// Identifies one metadata-certified key column by its exact name, ordinal, and native type.
+struct ObservationCertifiedKeyColumn: Hashable, Sendable {
+    /// The exact case-sensitive metadata column name.
+    let columnName: String
+    /// The one-based native metadata column ordinal.
+    let columnIndex: UInt64
+    /// The exact native metadata type spelling.
+    let dataType: String
+}
+
+/// Holds bounded, complete exact-value sets for one or more certified relation columns.
+struct ObservationKeyDomains: Hashable, Sendable {
+    /// The maximum number of restricted columns in one dependency or impact.
+    static let maximumRestrictedColumns = 8
+    /// The maximum number of distinct exact values in one column domain.
+    static let maximumValuesPerColumn = 8
+    /// The maximum number of distinct exact values across all column domains.
+    static let maximumTotalValues = 16
+
+    /// Exact values keyed by their full certified metadata column identity.
+    let valuesByColumn: [ObservationCertifiedKeyColumn: Set<ObservationKeyScalar>]
+
+    /// Creates non-empty domains only when every exact-value cap remains satisfied.
+    init?(valuesByColumn: [ObservationCertifiedKeyColumn: Set<ObservationKeyScalar>]) {
+        guard !valuesByColumn.isEmpty,
+              valuesByColumn.count <= Self.maximumRestrictedColumns,
+              valuesByColumn.values.allSatisfy({ !$0.isEmpty && $0.count <= Self.maximumValuesPerColumn }) else {
+            return nil
+        }
+        let totalValues = valuesByColumn.values.reduce(into: 0) { total, values in
+            total += values.count
+        }
+        guard totalValues <= Self.maximumTotalValues else {
+            return nil
+        }
+        self.valuesByColumn = valuesByColumn
+    }
+
+    /// Reports whether these complete domains prove at least one shared column disjoint.
+    func isDisjoint(from other: Self) -> Bool {
+        for (column, values) in valuesByColumn {
+            guard let otherValues = other.valuesByColumn[column] else {
+                continue
+            }
+            if values.isDisjoint(with: otherValues) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
 /// Carries one certified relation proof from a prepared observation or ordinary mutation.
 struct ObservationRelationCandidate: Hashable, Sendable {
     /// The complete native identity certified by the metadata snapshot.
     let identity: ObservationCertifiedRelationIdentity
     /// The epoch whose proof must still be clean when the candidate is installed or published.
     let expectedEpoch: ObservationCatalogEpoch
+    /// Complete exact key domains, or `nil` for the D4 certified relation-whole form.
+    let keyDomains: ObservationKeyDomains?
 
     /// Creates a candidate whose expected epoch is the identity's proof epoch.
-    init(identity: ObservationCertifiedRelationIdentity) {
+    init(
+        identity: ObservationCertifiedRelationIdentity,
+        keyDomains: ObservationKeyDomains? = nil
+    ) {
         self.identity = identity
         expectedEpoch = identity.epoch
+        self.keyDomains = keyDomains
     }
 }
 

@@ -200,6 +200,146 @@ struct ObservationDependencyTests {
         )
     }
 
+    @Test("Exact key domains match only through shared certified columns")
+    func exactKeyDomainsUseOnlySharedCertifiedColumns() throws {
+        let epoch = ObservationCatalogEpoch(rawValue: 11)
+        let identity = ObservationCertifiedRelationIdentity(
+            epoch: epoch,
+            databaseName: "memory",
+            schemaName: "main",
+            tableName: "items",
+            databaseOid: 10,
+            schemaOid: 20,
+            tableOid: 30
+        )
+        let id = ObservationCertifiedKeyColumn(
+            columnName: "id",
+            columnIndex: 1,
+            dataType: "BIGINT"
+        )
+        let tenant = ObservationCertifiedKeyColumn(
+            columnName: "tenant",
+            columnIndex: 2,
+            dataType: "INTEGER"
+        )
+        let idA = try #require(ObservationKeyDomains(valuesByColumn: [id: [.int64(1)]]))
+        let idB = try #require(ObservationKeyDomains(valuesByColumn: [id: [.int64(2)]]))
+        let idAAndTenant1 = try #require(
+            ObservationKeyDomains(valuesByColumn: [id: [.int64(4)], tenant: [.int32(1)]])
+        )
+        let idAAndTenant2 = try #require(
+            ObservationKeyDomains(valuesByColumn: [id: [.int64(4)], tenant: [.int32(2)]])
+        )
+
+        let dependencyA = ObservationDependency.certifiedKeyDomains(identity, idA)
+        let impactA = ObservationInvalidation.certifiedKeyDomains(identity, idA)
+        let impactB = ObservationInvalidation.certifiedKeyDomains(identity, idB)
+
+        #expect(!dependencyA.matches(impactB))
+        #expect(dependencyA.matches(impactA))
+
+        let tenantOnly = try #require(
+            ObservationKeyDomains(valuesByColumn: [tenant: [.int32(2)]])
+        )
+        #expect(
+            ObservationDependency.certifiedKeyDomains(identity, idA)
+                .matches(.certifiedKeyDomains(identity, tenantOnly))
+        )
+        #expect(
+            !ObservationDependency.certifiedKeyDomains(identity, idAAndTenant1)
+                .matches(.certifiedKeyDomains(identity, idAAndTenant2))
+        )
+
+        #expect(ObservationDependency.certifiedRelation(identity).matches(impactA))
+        #expect(ObservationDependency.certifiedKeyDomains(identity, idA).matches(.certifiedRelation(identity)))
+        #expect(ObservationDependency.certifiedKeyDomains(identity, idA).matches(.tables([])))
+        #expect(ObservationDependency.tables([]).matches(impactA))
+
+        let nextEpochIdentity = ObservationCertifiedRelationIdentity(
+            epoch: ObservationCatalogEpoch(rawValue: 12),
+            databaseName: identity.databaseName,
+            schemaName: identity.schemaName,
+            tableName: identity.tableName,
+            databaseOid: identity.databaseOid,
+            schemaOid: identity.schemaOid,
+            tableOid: identity.tableOid
+        )
+        #expect(
+            ObservationDependency.certifiedKeyDomains(identity, idA)
+                .matches(.certifiedKeyDomains(nextEpochIdentity, idB))
+        )
+        let otherRelation = ObservationCertifiedRelationIdentity(
+            epoch: epoch,
+            databaseName: identity.databaseName,
+            schemaName: identity.schemaName,
+            tableName: "other_items",
+            databaseOid: identity.databaseOid,
+            schemaOid: identity.schemaOid,
+            tableOid: 31
+        )
+        #expect(
+            !ObservationDependency.certifiedKeyDomains(identity, idA)
+                .matches(.certifiedKeyDomains(otherRelation, idA))
+        )
+
+        let unionWouldBeTooNarrow = impactA.merged(with: impactB)
+        #expect(unionWouldBeTooNarrow == .certifiedRelation(identity))
+        #expect(impactA.merged(with: impactA) == impactA)
+        #expect(impactA.merged(with: .certifiedRelation(identity)) == .certifiedRelation(identity))
+        #expect(impactA.merged(with: .certifiedRelation(otherRelation)) == .database)
+    }
+
+    @Test("Empty and over-cap key domains fail closed")
+    func emptyAndOverCapKeyDomainsFailClosed() throws {
+        let identity = ObservationCertifiedRelationIdentity(
+            epoch: ObservationCatalogEpoch(rawValue: 1),
+            databaseName: "memory",
+            schemaName: "main",
+            tableName: "items",
+            databaseOid: 10,
+            schemaOid: 20,
+            tableOid: 30
+        )
+        #expect(ObservationKeyDomains(valuesByColumn: [:]) == nil)
+
+        var tooManyColumns: [ObservationCertifiedKeyColumn: Set<ObservationKeyScalar>] = [:]
+        for index in 0...ObservationKeyDomains.maximumRestrictedColumns {
+            let column = ObservationCertifiedKeyColumn(
+                columnName: "c\(index)",
+                columnIndex: UInt64(index + 1),
+                dataType: "BIGINT"
+            )
+            tooManyColumns[column] = [.int64(Int64(index))]
+        }
+        #expect(ObservationKeyDomains(valuesByColumn: tooManyColumns) == nil)
+
+        let singleColumn = ObservationCertifiedKeyColumn(
+            columnName: "id",
+            columnIndex: 1,
+            dataType: "BIGINT"
+        )
+        let tooManyValues = Set((0...ObservationKeyDomains.maximumValuesPerColumn).map {
+            ObservationKeyScalar.int64(Int64($0))
+        })
+        #expect(ObservationKeyDomains(valuesByColumn: [singleColumn: tooManyValues]) == nil)
+
+        var tooManyTotalValues: [ObservationCertifiedKeyColumn: Set<ObservationKeyScalar>] = [:]
+        for index in 0..<3 {
+            let column = ObservationCertifiedKeyColumn(
+                columnName: "wide\(index)",
+                columnIndex: UInt64(index + 1),
+                dataType: "BIGINT"
+            )
+            tooManyTotalValues[column] = Set((0..<8).map { offset in
+                ObservationKeyScalar.int64(Int64(index * 8 + offset))
+            })
+        }
+        #expect(ObservationKeyDomains(valuesByColumn: tooManyTotalValues) == nil)
+
+        let wholeCandidate = ObservationRelationCandidate(identity: identity)
+        #expect(wholeCandidate.keyDomains == nil)
+    }
+
     @Test("Coordinator registrations update, coalesce, finish, and remain database-local")
     func coordinatorRegistrationsUpdateCoalesceFinishAndRemainDatabaseLocal() async throws {
         let firstDatabase = try Database.Runtime()

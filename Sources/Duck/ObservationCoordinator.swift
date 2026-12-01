@@ -74,6 +74,7 @@ struct ObservationRefreshCheckpoint: Sendable {
 /// Identifies the selected invalidation form captured by a deterministic route witness.
 enum ObservationPublicationKindForTesting: Equatable, Sendable {
     case certifiedRelation
+    case certifiedKeyDomains
     case legacyTables
     case database
 }
@@ -210,6 +211,10 @@ enum ObservationDependency: Equatable, Sendable {
     case database
     case tables(Set<ObservationTableName>)
     case certifiedRelation(ObservationCertifiedRelationIdentity)
+    case certifiedKeyDomains(
+        ObservationCertifiedRelationIdentity,
+        ObservationKeyDomains
+    )
 
     /// Analyzes DuckDB binder table names without executing the analysis SQL.
     static func analyze(sql: String, on nativeConnection: NativeConnection) -> Self {
@@ -241,7 +246,7 @@ enum ObservationDependency: Equatable, Sendable {
                 return true
             case .tables(let dependencyTables):
                 return !invalidatedTables.isDisjoint(with: dependencyTables)
-            case .certifiedRelation:
+            case .certifiedRelation, .certifiedKeyDomains:
                 return true
             }
         case .certifiedRelation(let invalidatedIdentity):
@@ -251,6 +256,25 @@ enum ObservationDependency: Equatable, Sendable {
             case .certifiedRelation(let dependencyIdentity):
                 return dependencyIdentity.epoch != invalidatedIdentity.epoch
                     || dependencyIdentity == invalidatedIdentity
+            case .certifiedKeyDomains(let dependencyIdentity, _):
+                return dependencyIdentity.epoch != invalidatedIdentity.epoch
+                    || dependencyIdentity == invalidatedIdentity
+            }
+        case .certifiedKeyDomains(let invalidatedIdentity, let invalidatedDomains):
+            switch self {
+            case .database, .tables:
+                return true
+            case .certifiedRelation(let dependencyIdentity):
+                return dependencyIdentity.epoch != invalidatedIdentity.epoch
+                    || dependencyIdentity == invalidatedIdentity
+            case .certifiedKeyDomains(let dependencyIdentity, let dependencyDomains):
+                guard dependencyIdentity.epoch == invalidatedIdentity.epoch else {
+                    return true
+                }
+                guard dependencyIdentity == invalidatedIdentity else {
+                    return false
+                }
+                return !dependencyDomains.isDisjoint(from: invalidatedDomains)
             }
         }
     }
@@ -261,6 +285,10 @@ enum ObservationInvalidation: Equatable, Sendable {
     case none
     case tables(Set<ObservationTableName>)
     case certifiedRelation(ObservationCertifiedRelationIdentity)
+    case certifiedKeyDomains(
+        ObservationCertifiedRelationIdentity,
+        ObservationKeyDomains
+    )
     case database
 
     /// Merges two invalidations while preserving database-wide dominance.
@@ -274,7 +302,22 @@ enum ObservationInvalidation: Equatable, Sendable {
             return .tables(left.union(right))
         case (.certifiedRelation(let left), .certifiedRelation(let right)):
             return left == right ? self : .database
+        case (
+            .certifiedKeyDomains(let leftIdentity, let leftDomains),
+            .certifiedKeyDomains(let rightIdentity, let rightDomains)
+        ):
+            guard leftIdentity == rightIdentity else {
+                return .database
+            }
+            return leftDomains == rightDomains
+                ? self
+                : .certifiedRelation(leftIdentity)
+        case (.certifiedRelation(let identity), .certifiedKeyDomains(let otherIdentity, _)),
+             (.certifiedKeyDomains(let otherIdentity, _), .certifiedRelation(let identity)):
+            return identity == otherIdentity ? .certifiedRelation(identity) : .database
         case (.tables, .certifiedRelation), (.certifiedRelation, .tables):
+            return .database
+        case (.tables, .certifiedKeyDomains), (.certifiedKeyDomains, .tables):
             return .database
         }
     }
@@ -461,9 +504,7 @@ actor ObservationCoordinator {
 
     /// Atomically validates and publishes one ordinary mutation's certified relation impact.
     func publishOrdinaryMutation(candidate: ObservationRelationCandidate?) async {
-        let expectedImpact: ObservationInvalidation = candidate.map {
-            .certifiedRelation($0.identity)
-        } ?? .database
+        let expectedImpact = candidate.map(candidateInvalidation(for:)) ?? .database
         await pauseBeforeInvalidationForTesting(expectedImpact)
 
         let invalidation: ObservationInvalidation
@@ -472,11 +513,21 @@ actor ObservationCoordinator {
            isCatalogEpochProofUsable,
            activeCatalogUncertaintyTokens.isEmpty,
            currentCatalogEpoch == candidate.expectedEpoch {
-            invalidation = .certifiedRelation(candidate.identity)
+            invalidation = candidateInvalidation(for: candidate)
         } else {
             invalidation = .database
         }
         deliver(invalidation)
+    }
+
+    /// Selects the certified relation-whole or exact key-domain invalidation for one candidate.
+    private func candidateInvalidation(
+        for candidate: ObservationRelationCandidate
+    ) -> ObservationInvalidation {
+        guard let keyDomains = candidate.keyDomains else {
+            return .certifiedRelation(candidate.identity)
+        }
+        return .certifiedKeyDomains(candidate.identity, keyDomains)
     }
 
     private func pauseBeforeInvalidationForTesting(_ invalidation: ObservationInvalidation) async {
@@ -526,7 +577,11 @@ actor ObservationCoordinator {
             subscriptions[subscriptionID] = subscription
             return false
         }
-        subscription.dependency = .certifiedRelation(candidate.identity)
+        if let keyDomains = candidate.keyDomains {
+            subscription.dependency = .certifiedKeyDomains(candidate.identity, keyDomains)
+        } else {
+            subscription.dependency = .certifiedRelation(candidate.identity)
+        }
         subscriptions[subscriptionID] = subscription
         return true
     }
@@ -546,6 +601,8 @@ actor ObservationCoordinator {
             kind = .legacyTables
         case .certifiedRelation:
             kind = .certifiedRelation
+        case .certifiedKeyDomains:
+            kind = .certifiedKeyDomains
         case .database:
             kind = .database
         }

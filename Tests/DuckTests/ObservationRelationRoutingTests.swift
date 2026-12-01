@@ -170,7 +170,7 @@ struct ObservationRelationRoutingTests {
         let unrelatedPublication = try #require(
             await coordinator.takePublicationRouteCaptureForTesting()
         )
-        #expect(unrelatedPublication.kind == .certifiedRelation)
+        #expect(unrelatedPublication.kind == .certifiedKeyDomains)
         #expect(unrelatedPublication.matchingRouteCount == 0)
         #expect(await coordinator.observationExecutionCountsForTesting[subscriptionID] == 1)
 
@@ -181,7 +181,7 @@ struct ObservationRelationRoutingTests {
         let relevantPublication = try #require(
             await coordinator.takePublicationRouteCaptureForTesting()
         )
-        #expect(relevantPublication.kind == .certifiedRelation)
+        #expect(relevantPublication.kind == .certifiedKeyDomains)
         #expect(relevantPublication.matchingRouteCount == 1)
 
         let converged = try #require(try await iterator.next())
@@ -230,7 +230,7 @@ struct ObservationRelationRoutingTests {
         let certifiedUnrelatedWrite = try #require(
             await coordinator.takePublicationRouteCaptureForTesting()
         )
-        #expect(certifiedUnrelatedWrite.kind == .certifiedRelation)
+        #expect(certifiedUnrelatedWrite.kind == .certifiedKeyDomains)
         #expect(certifiedUnrelatedWrite.matchingRouteCount == 2)
         let afterCertifiedWrite = try await events.next(phase: .afterRefreshBeforeLeaseReturn)
         let afterCertifiedWrite2 = try await events.next(phase: .afterRefreshBeforeLeaseReturn)
@@ -545,7 +545,7 @@ struct ObservationRelationRoutingTests {
         #expect(await coordinator.armPublicationRouteCaptureForTesting())
         await gate.resume()
         _ = try await mutation.value
-        if case .certifiedRelation? = await gate.invalidation() {
+        if case .certifiedKeyDomains? = await gate.invalidation() {
             #expect(Bool(true))
         } else {
             Issue.record("Expected the pre-publication mutation candidate to be certified.")
