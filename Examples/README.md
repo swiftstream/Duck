@@ -5,13 +5,13 @@ The repository includes two small iOS applications that demonstrate the same Duc
 - [`SwiftUI/DuckDemo.xcodeproj`](SwiftUI/DuckDemo.xcodeproj) - SwiftUI
 - [`UIKit/DuckDemo.xcodeproj`](UIKit/DuckDemo.xcodeproj) - UIKit
 
-Both projects target iOS 15 or later and build in Swift 6 mode with MainActor default isolation and strict memory safety. The checked-in Xcode projects reference the published Duck package from version 1.1.0 with an up-to-next-major requirement.
+Both projects target iOS 15 or later and build in Swift 6 mode with MainActor default isolation and strict memory safety. The checked-in Xcode projects reference the public Duck package from version 1.2.0 with an up-to-next-major requirement.
 
 ## Run an example
 
 Open either `.xcodeproj` directly in Xcode, select an installed iPhone Simulator, and press Run.
 
-No separate package checkout is required. Resolve Duck 1.1.0 or later within the 1.x range to use the canonical pooling behavior described below. To test local development changes, use a disposable copy of the project with a local Swift package reference to this repository root.
+No separate package checkout is required. Resolve Duck 1.2.0 or later within the 1.x range. To test local development changes, use a disposable copy of the project with a local Swift package reference to this repository root.
 
 ## Shared database model
 

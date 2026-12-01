@@ -1,16 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.2.0
 
-- Upgrades Swift Stream SQL to 3.2.0 and uses its released same-render preparation traces as the semantic authority for observation mutation routing.
-- Narrows ordinary successful mutation invalidation only when complete current proof exists: exact fully-qualified relation effects can route relation-locally, and supported exact UUID/integer equality domains can route key-locally.
-- Re-certifies reusable Statement mutation precision from each invocation's current bindings instead of caching first-execution value truth.
-- Accumulates transaction impact monotonically from a clean captured catalog epoch and cache-hit relation facts; unsupported, ambiguous, stale or missing proof broadens conservatively to Database-wide.
-- Keeps Appender invalidation deliberately Database-wide/global, including inside transactions.
-- Preserves latest-state/coalescing Observation semantics while allowing unrelated relations and provably disjoint exact key domains to skip reruns.
-- Adds deterministic non-timed scale coverage: an exact 1,000,000-row lane, an exact 100-observation/high-write lane, bounded route/execution/resource counters, preserved 191-commit coalescing, and cancellation/rollback non-leakage.
-- Final local technical validation passed 940 tests / 36 suites on Swift 6.3.3 and 951 tests / 36 suites on Xcode-27 Swift 6.4. These counts are correctness evidence, not a throughput or latency benchmark.
-- Closes the historical `OBSERVATION-SCALABILITY-V1_1` debt. 1.1.0 remains the latest published stable release until a separately authorized 1.2 release is prepared and published.
+- Upgrades Swift Stream SQL to 3.2.0 and uses same-render semantic preparation traces for safe Observation mutation routing.
+- Narrows invalidation when complete proof exists: exact fully-qualified relation effects can route relation-locally, and supported exact UUID/integer equality domains can route key-locally.
+- Re-certifies reusable Statement precision from each invocation's current bindings instead of reusing first-execution value truth.
+- Accumulates transaction impact monotonically from a clean captured catalog epoch; unsupported, ambiguous, stale or missing proof broadens conservatively to Database-wide.
+- Keeps Appender invalidation deliberately Database-wide, including inside transactions.
+- Preserves the existing latest-state/coalescing Observation API while allowing unrelated relations and provably disjoint exact key domains to skip unnecessary reruns.
+- Adds deterministic large-workload correctness coverage, including a real 1,000,000-row lane and a 100-observation high-write lane, without turning those checks into a throughput or latency claim.
 
 ## 1.1.0
 

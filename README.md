@@ -55,11 +55,9 @@ SQLite, Core Data, SwiftData, Realm, and similar tools all have valid use cases.
 
 ## Installation
 
-Use Duck 1.1.0 or later within the 1.x release series. Upgrading from 1.0? See the [release notes](RELEASE_NOTES.md#migration-from-10-important-behavior-changes) for changes to explicit Connection and Pool ownership.
+Use Duck 1.2.0 or later within the 1.x release series. Upgrading from 1.0? See the [Duck 1.1 migration notes](RELEASE_NOTES_1_1.md#migration-from-10-important-behavior-changes) for the explicit Connection and Pool ownership changes introduced in 1.1.
 
-The current `master` branch also contains the independently accepted Duck 1.2 Observation invalidation work documented below, but 1.2 has not been published yet. The installation examples in this section still resolve the latest stable 1.1.0 release until a separately authorized 1.2 release is published.
-
-Duck uses release tags without a version prefix, such as `1.1.0`.
+Duck uses release tags without a version prefix, such as `1.2.0`.
 
 ### Xcode
 
@@ -67,7 +65,7 @@ For an iOS or macOS app, add Duck directly from Xcode:
 
 1. Choose `File -> Add Package Dependencies`.
 2. Enter `https://github.com/SwiftStream/Duck`.
-3. Use `Up to Next Major Version` starting from `1.1.0`.
+3. Use `Up to Next Major Version` starting from `1.2.0`.
 4. Add the `Duck` product to your app target.
 
 Then:
@@ -87,7 +85,7 @@ If your project is itself a Swift package, add Duck in the usual Swift Package M
 ```swift
 .package(
     url: "https://github.com/SwiftStream/Duck",
-    from: "1.1.0"
+    from: "1.2.0"
 )
 ```
 
@@ -1799,7 +1797,7 @@ The package manifest declares:
 - iOS 15 or newer;
 - macOS 12 or newer.
 
-The current `master` / accepted 1.2 technical line depends on SQL `3.2.0..<4.0.0`. Published Duck 1.1.0 used the earlier SQL 3.1 line.
+Duck 1.2.0 depends on SQL `3.2.0..<4.0.0`.
 
 Duck embeds DuckDB 2.0.0.
 
@@ -1894,7 +1892,8 @@ The checked-in demos and run instructions are here:
 ## Release notes
 
 - [Changelog](CHANGELOG.md)
-- [Duck 1.1.0 release notes](RELEASE_NOTES.md)
+- [Duck 1.2.0 release notes](RELEASE_NOTES.md)
+- [Duck 1.1.0 release notes](RELEASE_NOTES_1_1.md)
 - [Duck 1.0.0 release notes](RELEASE_NOTES_1_0.md)
 
 ## Community

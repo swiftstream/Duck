@@ -8,7 +8,7 @@ Ideas and maintainer-prioritized capabilities that are not yet active approved i
 
 The 1.2 Observation invalidation technical campaign is complete and independently accepted locally. It is no longer future implementation work and must not be re-opened from historical research provenance.
 
-No remote release action is authorized by that closure. The next release-related work, when explicitly authorized, is bounded 1.2 release preparation against the accepted technical Product bytes: final release snapshot docs/examples, release-candidate review, first-time-user/rebind validation as required by [RELEASE_PUBLICATION.md](RELEASE_PUBLICATION.md), and then separately authorized branch/tag/publication steps.
+Duck 1.2.0 release preparation is now active approved work, so it no longer belongs to the future backlog. Current release mechanics and gates are owned by [TASKS.md](TASKS.md) and [RELEASE_PUBLICATION.md](RELEASE_PUBLICATION.md).
 
 - Separate artifact/build-cache inventory and safe cleanup planning remains future maintenance work. Preserve immutable acceptance evidence, distinguish disposable caches from durable evidence, review shared/active paths before deleting anything, and update SECONDARY/POWER/ULTRA workflow cache reuse, disk preflight and cleanup policy. No automatic deletion now.
 - Advanced Appender and remaining recursive/composite Value families beyond native LIST/STRUCT P0 stay deferred and separately prioritized.

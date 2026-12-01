@@ -8,8 +8,8 @@ Duck 1.1.0 remains the latest published stable release, published November 26, 2
 
 The local Duck 1.2 Observation invalidation technical campaign is complete and independently accepted. D0-D8 closed at technical HEAD `213683086e348e777ff1e848cd2c3c5b0c356a38`: SQL 3.2 same-render semantic traces, catalog/epoch proof lifetimes, exact relation routing, bounded exact UUID/integer key routing, transaction accumulation, reusable Statement per-execution precision, and deterministic final scale evidence are accepted. Appender remains Database-wide/global. Full validation passed 940 tests / 36 suites on Swift 6.3.3 and 951 tests / 36 suites on Xcode-27 Swift 6.4. The fresh whole-campaign audit found no false-negative gap, and GLOBAL PRIMARY recorded final technical acceptance.
 
-The `OBSERVATION-SCALABILITY-V1_1` debt is technically closed and stable documentation synchronization is now part of accepted repository state. No Product implementation task is active.
+The `OBSERVATION-SCALABILITY-V1_1` debt is technically closed and stable documentation synchronization is accepted. No Product implementation task is active.
 
-No push, semantic tag, GitHub Release, or 1.2 publication is authorized by this state. A future 1.2 release-preparation wave must follow [RELEASE_PUBLICATION.md](RELEASE_PUBLICATION.md) and obtain explicit maintainer authorization for each remote publication boundary.
+The maintainer approved `RELEASE_VERSION=1.2.0` and `RELEASE_TAG=1.2.0`, and authorized the normal release sequence including branch push, exact semantic tag creation/push, and GitHub Release publication after the required gates in [RELEASE_PUBLICATION.md](RELEASE_PUBLICATION.md) pass. The active task is therefore the bounded 1.2.0 release snapshot, first-time README/Xcode integration, independent exact-candidate audit, and then the gated remote publication sequence. Force-push, tag rewriting, history rewriting, and bypassing release gates remain unauthorized.
 
 Post-1.1 artifact compaction remains historical completed work. No automatic cleanup, timing benchmark campaign, new platform claim, or unrelated Product work is authorized by this current state.
