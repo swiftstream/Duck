@@ -437,4 +437,52 @@ struct ObservationKeyRoutingTests {
             control: control
         )
     }
+
+    @Test("Case-variant UPDATE assignment broadens instead of preserving a stale old key domain")
+    func caseVariantUpdateAssignmentBroadensWholeRelation() async throws {
+        let fixture = try await makeD5UUIDFixture("d5_uuid_case_variant_update")
+        let coordinator = fixture.runtime.observationCoordinator
+        let control = ObservationRefreshTestControl()
+        await coordinator.installTestControl(control)
+        let a = try #require(UUID(uuidString: "123e4567-e89b-12d3-a456-426614174050"))
+        let b = try #require(UUID(uuidString: "123e4567-e89b-12d3-a456-426614174051"))
+
+        _ = try await fixture.pool.connection { connection in
+            try await connection.execute(d5Insert(a, value: 1, into: fixture.table))
+        }
+
+        let observationB = try fixture.runtime.observe(d5SelectById(fixture.table, b))
+        var iteratorB = observationB.makeAsyncIterator()
+        #expect(try #require(try await iteratorB.next()).rows.isEmpty)
+
+        let update = SQL.update(fixture.table)
+            .set[items: DB.Column("ID") == b]
+            .where(fixture.table.column("id") == a)
+        let snapshot = try PreparedQuerySnapshot(update)
+        guard case .complete(let semantics) = snapshot.preparationTrace,
+              case .directUpdate(let tracedUpdate) = semantics.statement else {
+            Issue.record("Expected complete direct UPDATE semantics for the case-variant assignment proof.")
+            return
+        }
+        #expect(tracedUpdate.assignments.count == 1)
+        #expect(tracedUpdate.assignments.first?.column.column == "ID")
+
+        #expect(await coordinator.armPublicationRouteCaptureForTesting())
+        _ = try await fixture.pool.connection { connection in
+            try await connection.execute(update)
+        }
+        let publication = try #require(await coordinator.takePublicationRouteCaptureForTesting())
+        #expect(publication.kind == .certifiedRelation)
+        #expect(publication.matchingRouteCount == 1)
+
+        let converged = try #require(try await iteratorB.next())
+        #expect(converged.rows.count == 1)
+        #expect(converged.rows.first?["id"] == .uuid(b))
+
+        try await finishD5Observations(
+            [iteratorB],
+            fixture: fixture,
+            control: control
+        )
+    }
 }

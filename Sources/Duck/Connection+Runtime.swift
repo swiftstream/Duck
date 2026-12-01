@@ -1345,6 +1345,15 @@ extension Connection {
                 guard !oldDomains.exceededCap else {
                     return ObservationRelationCandidate(identity: facts.identity)
                 }
+                for assignment in update.assignments {
+                    guard certifiedKeyColumn(
+                        assignment.column,
+                        relation: update.relation,
+                        facts: facts
+                    ) != nil else {
+                        return ObservationRelationCandidate(identity: facts.identity)
+                    }
+                }
                 var impactDomains = oldDomains.valuesByColumn
                 for (column, oldValues) in oldDomains.valuesByColumn {
                     let assignments = update.assignments.filter {
