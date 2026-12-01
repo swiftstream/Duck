@@ -154,10 +154,18 @@ struct ConnectionPoolAppenderTests {
         let releaseAppender = PoolAppenderGate()
         let coordination = PoolAppenderCoordination()
 
+        let setupId = try await pool.connection { connection in
+            let table = DB.Table(tableName)
+            try await createPoolAppenderTable(table, on: connection)
+            #expect(await connection.runtime.isCatalogCoreTaintedForTesting())
+            return connection.id
+        }
+
         let poolReturnTask = Task<Void, Error> {
             try await pool.connection { connection in
-                let table = DB.Table(tableName)
-                try await createPoolAppenderTable(table, on: connection)
+                #expect(connection.id != setupId)
+                #expect(await connection.runtime.isCatalogCoreTaintedForTesting() == false)
+
                 let appenderTask = Task<Void, Error> {
                     let taskTable = DB.Table(tableName)
                     try await connection.appender(to: taskTable) { appender in

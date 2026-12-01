@@ -477,7 +477,7 @@ struct SelectedColumnAppenderTests {
         let database = try Database.Runtime()
         let pool = try database.pool(maximumConnections: 1)
         let table = DB.Table("selected_pool")
-        let firstId = try await pool.connection { connection in
+        let setupId = try await pool.connection { connection in
             _ = try await connection.execute(
                 SQL
                     .create
@@ -488,6 +488,14 @@ struct SelectedColumnAppenderTests {
                             .default(expression: selectedAppenderDefault(Int32(12)))
                     )
             )
+            #expect(await connection.runtime.isCatalogCoreTaintedForTesting())
+            return connection.id
+        }
+
+        let firstId = try await pool.connection { connection in
+            #expect(connection.id != setupId)
+            #expect(await connection.runtime.isCatalogCoreTaintedForTesting() == false)
+
             try await connection.appender(to: table, columns: ["id"]) { appender in
                 try await appender.append(Int32(1))
             }

@@ -552,14 +552,22 @@ struct ConnectionPoolTransactionTests {
         let pool = try database.pool(maximumConnections: 1)
         let table = DB.Table(makePoolTransactionTableName())
 
-        let l1 = try await pool.connection { connection in
-            let leaseToken = try #require(connection.authority.poolLeaseToken)
+        let setupId = try await pool.connection { connection in
             try await SQL
                 .create
                 .table[any: table]
                 .tableDefinitions(NewColumn("id", .integer))
                 .execute(on: connection)
 
+            #expect(await connection.runtime.isCatalogCoreTaintedForTesting())
+            return connection.id
+        }
+
+        let l1 = try await pool.connection { connection in
+            #expect(connection.id != setupId)
+            #expect(await connection.runtime.isCatalogCoreTaintedForTesting() == false)
+
+            let leaseToken = try #require(connection.authority.poolLeaseToken)
             return (
                 connection: connection,
                 id: connection.id,
