@@ -14,7 +14,7 @@
 
 - Promotes the lightweight identity spelling to `Database`; keeps `DatabaseIdentifier` as a deprecated source-compatible typealias.
 - Makes `connect()` a manual canonical lease with explicit `Connection.release()`; scoped access remains the preferred default.
-- Requires pool configuration before first use; deprecated explicit pool access returns the same canonical pool, and shutdown is terminal for its runtime. See [migration notes](RELEASE_NOTES.md#migration-from-10-important-behavior-changes).
+- Requires pool configuration before first use; deprecated explicit pool access returns the same canonical pool, and shutdown is terminal for its runtime. See [migration notes](RELEASE_NOTES_1_1.md#migration-from-10-important-behavior-changes).
 - Moves Observation refreshes onto scoped canonical leases, so idle iterators do not pin Connections. Retains latest-state coalescing and conservative Database-wide mutation invalidation, including Appender writes, rather than unsafe target-only filtering.
 - Preserves committed-state refresh across COMMIT races, rollback and cancellation; bounds pending invalidation demand. Observation is not a per-mutation event log.
 - Keeps retiring native Connections counted until physical disconnect, destroys lease-bound native children before disconnect, and rejects new checkout on unsafe retirement instead of reporting false shutdown success.
